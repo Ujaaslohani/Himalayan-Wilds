@@ -1099,6 +1099,7 @@ struct SkinState {
   skinned::Pose pose;
   float poseClock = -1, hitClock = -1;
   Vec3 head, b0, b1;
+  float shakeT = 0; bool shook = true;   // v1.1.15: shaking the water off after wading
   float wet = 0;          // v1.1.11: coat soaked from the river, dries over ~2 minutes
   float hy = 0, hp = 0;   // v1.1.1: head turned towards the player (radians, smoothed)
 };
@@ -1378,10 +1379,21 @@ static int chooseClip(const skinned::Model* m, const Animal* a, float& rate) {
   if (a->state == S_DOWNED) c = m->clip("Death");
   else if (a->lunge > 0.2f || a->state == S_ATTACK || a->state == S_POUNCE) c = m->clip(pred ? "Attack" : "Attack_Headbutt");
   else if (v > 3.2f) { rate = clampf(v / (pred ? 7.5f : 6.8f), 0.7f, 1.7f); c = m->clip("Gallop"); }  // deer: ~2.6 strides/s at full flight, so hooves don't skate
-  else if (v > 0.15f) { rate = clampf(v / (pred ? 1.6f : 1.3f), 0.5f, 2.2f); c = m->clip("Walk"); }
+  else if (v > 0.15f) {
+    rate = clampf(v / (pred ? 1.6f : 1.3f), 0.5f, 2.2f);
+    if (a->hp < SPEC[a->sp].hp * 0.6f) c = m->clip("Limp");   // v1.1.15: badly hurt: favours a leg
+    if (c < 0) c = m->clip("Walk");
+  }
+  else if (g_skin[a->id].shakeT > 0) c = m->clip("Shake");   // v1.1.15: just came out of the water
+  else if (a->sp == SP_WOLF && E.daylight < 0.25f && a->state != S_STALK && a->state != S_CHARGE &&
+           std::fmod((float)E.clock + a->id * 37.0f, 75.0f) < 4.5f) c = m->clip("Howl");   // v1.1.15: night howl, now and then
   else if (pred && (a->state == S_STALK || a->state == S_CHARGE)) c = m->clip("Snarl");   // v1.1.1: the wolf bares its teeth while it sizes you up
-  else if (a->state == S_GRAZE && isSentinel(a)) c = m->clip("Idle");   // v1.1.3: one of a grazing herd keeps its head up and watches
-  else if (a->state == S_GRAZE || a->state == S_FEED) c = m->clip("Eating");
+  else if (a->state == S_GRAZE && isSentinel(a)) { c = m->clip("Alert"); if (c < 0) c = m->clip("Idle"); }   // v1.1.15: head high, scanning   // v1.1.3: one of a grazing herd keeps its head up and watches
+  else if (a->state == S_GRAZE || a->state == S_FEED) {
+    RiverHit rh = world::riverQuery(a->x, a->z);   // v1.1.15: at the water's edge it drinks instead of grazing
+    if (a->state == S_GRAZE && rh.d < rh.hw + 2.5f) c = m->clip("Drink");
+    if (c < 0) c = m->clip("Eating");
+  }
   if (c < 0) c = m->clip("Idle");
   return c < 0 ? 0 : c;
 }
@@ -1439,6 +1451,34 @@ static void drawSkinList(std::vector<SkinDraw>& L, bool shadow) {
         s.hy += (ty - s.hy) * k; s.hp += (tpch - s.hp) * k;
         if (nk >= 0) skinned::aimHead(*d.m, s.pose, nk, s.hy, s.hp);
       }
+      if (d.a->state != S_DOWNED && d.a->gaitV < 0.4f) {
+        // v1.1.16: alive while standing: the chest heaves with each breath, the tail swishes, an ear flicks now and
+        // then (layered on top of whatever clip is playing)
+        struct Rig { int torso = -1, tail = -1; std::vector<int> ears; };
+        static std::unordered_map<const skinned::Model*, Rig> rigs;
+        auto it = rigs.find(d.m);
+        if (it == rigs.end()) {
+          Rig r;
+          r.torso = d.m->joint("Torso");
+          for (int j = 0; j < d.m->nJ; j++) {
+            std::string n = d.m->jointName[j], l = n;
+            for (auto& c : l) c = (char)std::tolower((unsigned char)c);
+            bool parentSame = d.m->parent[j] >= 0;
+            if (r.tail < 0 && (l.find("tail") != std::string::npos || l.find("queue") != std::string::npos)) r.tail = j;
+            if (l.find("forearm") == std::string::npos && (l.rfind("ear1", 0) == 0 || l.find("ear_l_01") != std::string::npos || l.find("ear_r_01") != std::string::npos)) r.ears.push_back(j);
+            (void)parentSame;
+          }
+          it = rigs.emplace(d.m, r).first;
+        }
+        float t = (float)E.clock + d.a->id * 1.37f;
+        bool hurried = d.a->aware > 0.5f;
+        if (it->second.torso >= 0) skinned::aimHead(*d.m, s.pose, it->second.torso, 0, std::sin(t * 6.283f * (hurried ? 0.7f : 0.3f)) * (hurried ? 0.018f : 0.01f));
+        if (it->second.tail >= 0) skinned::aimHead(*d.m, s.pose, it->second.tail, std::sin(t * 2.1f) * 0.22f + std::sin(t * 5.3f) * 0.06f, 0);
+        for (size_t e = 0; e < it->second.ears.size(); e++) {
+          float ph = std::fmod(t + e * 2.9f, 7.0f);
+          if (ph < 0.35f) skinned::aimHead(*d.m, s.pose, it->second.ears[e], std::sin(ph / 0.35f * 3.1416f * 2) * 0.45f, 0.1f);
+        }
+      }
       s.poseClock = E.clock;
       auto at = [&](const char* jn, Vec3& out) {
         int j = d.m->joint(jn);
@@ -1450,6 +1490,15 @@ static void drawSkinList(std::vector<SkinDraw>& L, bool shadow) {
       s.hitClock = E.clock;
     }
     skinned::setWhite(d.a->id == g_whiteId ? 1.0f : 0.0f);
+    {   // fur shells within ~12 m (fading in from 14 m), never in the shadow pass, at most 2 animals a frame
+      static int furN = 0, furF = -1;
+      if (furF != render::frameNo) { furF = render::frameNo; furN = 0; }
+      float dx = d.a->x - E.player.pos.x, dz = d.a->z - E.player.pos.z, dd = std::sqrt(dx * dx + dz * dz);
+      float fk = shadow ? 0.0f : clampf((14.0f - dd) / 3.0f, 0.0f, 1.0f) * (1 - 0.6f * s.wet);
+      if (fk > 0 && furN >= 2) fk = 0;
+      if (fk > 0) furN++;
+      skinned::setFur(fk);
+    }
     skinned::setWet(s.wet);
     skinned::draw(*d.m, s.pose, d.xf, shadow);
   }
@@ -1486,6 +1535,18 @@ static void fill(bool shadow) {
     {
       float sc = 1;
       if (const skinned::Model* sm = skinFor(a, sc)) {
+        {  // v1.1.12: far LOD (Blender-decimated, same skeleton) beyond 30 m: ~1/4 of the triangles
+          static std::unordered_map<const skinned::Model*, const skinned::Model*> lods;
+          auto it = lods.find(sm);
+          if (it == lods.end()) {
+            const skinned::Model* lm = nullptr;
+            for (const char* nm : {"wolf", "leopard", "deer", "stag", "stag_realistic", "bear", "boar", "goat"})
+              if (sm == skinned::load(std::string("animals/") + nm + ".anim")) lm = skinned::load(std::string("animals/") + nm + "_lod.anim");
+            it = lods.emplace(sm, lm).first;
+          }
+          float dx = a->x - p.x, dz = a->z - p.z;
+          if (it->second && it->second->nJ == sm->nJ && dx * dx + dz * dz > 30.0f * 30.0f) sm = it->second;
+        }
         // v1.1.11: the body follows the ground: pitched along slopes, rolled across them (from the terrain under the
         // fore and hind feet and either flank), so legs no longer float or sink on hillsides
         float tp = 0, tr = 0;
@@ -1502,6 +1563,9 @@ static void fill(bool shadow) {
           SkinState& ss = g_skin[a->id];
           bool inW = world::waterHeightAt(a->x, a->z) > a->y + 0.15f;
           ss.wet = inW ? std::min(1.0f, ss.wet + dt * 2) : std::max(0.0f, ss.wet - dt / 120.0f);
+          if (inW) ss.shook = false;
+          else if (!ss.shook && ss.wet > 0.85f && a->gaitV < 0.3f) { ss.shook = true; ss.shakeT = 1.6f; }
+          ss.shakeT = std::max(0.0f, ss.shakeT - dt);
         }
         Mat4 xf = Mat4::compose({a->x, a->y + a->leap + a->rear * 0.25f, a->z}, Quat::axisAngle({0, 1, 0}, a->yaw) * Quat::axisAngle({1, 0, 0}, tp) * Quat::axisAngle({0, 0, 1}, tr), {sc, sc, sc});
         if (shadow) g_skinShadow.push_back({a, sm, xf});

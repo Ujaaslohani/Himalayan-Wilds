@@ -19,6 +19,7 @@ layout(location = 3) in uvec4 a_joints;
 layout(location = 4) in vec4 a_w;
 layout(location = 5) in vec2 a_uv;
 uniform mat4 u_bones[52];
+uniform float u_shell;   // v1.1.16: fur shell offset along the normal (metres; 0 = the body itself)
 out vec2 v_uv;
 out vec3 v_wpos;
 out vec3 v_nrm;
@@ -31,8 +32,9 @@ void main(){
   v_uv = a_uv;
   mat4 sk = u_bones[a_joints.x] * a_w.x + u_bones[a_joints.y] * a_w.y + u_bones[a_joints.z] * a_w.z + u_bones[a_joints.w] * a_w.w;
   vec4 wp = sk * vec4(a_pos, 1.0);
-  v_wpos = wp.xyz;
   v_nrm = mat3(sk) * a_nrm;
+  if (u_shell > 0.0) wp.xyz += normalize(v_nrm) * u_shell * (a_col.a > 0.5 ? 1.0 : 0.0) - vec3(0.0, u_shell * u_shell * 6.0, 0.0);   // hair droops a little
+  v_wpos = wp.xyz;
   v_col = a_col.rgb;
   v_eye = 1.0 - a_col.a;   // eye discs carry alpha 0 (added to the wolf and leopard models in v0.9.90)
 #ifdef SHADOW_PASS
@@ -55,9 +57,12 @@ in float v_depth;
 in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform float u_hasTex;
+uniform sampler2D u_nrmTex;
+uniform float u_hasNrm;
 uniform float u_white;
 uniform float u_animWet;   // v1.1.11: soaked after wading / swimming
 uniform float u_spots;  // >0: leopard rosettes, cells per model unit
+uniform float u_shell, u_shellK, u_furFreq;   // v1.1.16: fur shells (layer 0..1, strands per model unit)
 out vec4 fragColor;
 vec3 hash3(vec3 p) {
   p = vec3(dot(p, vec3(127.1, 311.7, 74.7)), dot(p, vec3(269.5, 183.3, 246.1)), dot(p, vec3(113.5, 271.9, 124.6)));
@@ -86,10 +91,32 @@ void main(){
 #ifdef SHADOW_PASS
   fragColor = vec4(1.0);
 #else
+  if (u_shell > 0.0) {   // fur: each shell keeps only the strands still this long (thinning toward the tips)
+    if (v_eye > 0.5) discard;
+    vec3 hp = v_bpos * u_furFreq;
+    vec3 hc = floor(hp);
+    float len = fract(sin(dot(hc, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+    vec3 f = fract(hp) - 0.5;
+    if (len < u_shellK || dot(f, f) > 0.2 * (1.0 - u_shellK * 0.7)) discard;
+  }
   vec3 n = normalize(v_nrm);
   if (!gl_FrontFacing) n = -n;
   vec3 alb = srgbToLinear(v_col);
   if (u_hasTex > 0.5) alb = srgbToLinear(texture(u_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb);   // v1.1.8: the model's own painted coat
+  {  // v1.1.12: the model's baked normal map (fur clumps, muscles, face) on a low-poly body; tangent frame from screen
+     // derivatives (no tangent attribute), only within 35 m
+    vec2 uvT = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec3 dp1 = dFdx(v_wpos), dp2 = dFdy(v_wpos);
+    vec2 du1 = dFdx(uvT), du2 = dFdy(uvT);
+    if (u_hasNrm > 0.5 && v_depth < 35.0) {
+      vec3 p2 = cross(dp2, n), p1 = cross(n, dp1);
+      vec3 T = p2 * du1.x + p1 * du2.x, B = p2 * du1.y + p1 * du2.y;
+      float im = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
+      vec3 tn = texture(u_nrmTex, uvT).xyz * 2.0 - 1.0;
+      vec3 nm = normalize(T * im * tn.x + B * im * tn.y + n * max(tn.z, 0.2));
+      n = normalize(mix(nm, n, smoothstep(20.0, 35.0, v_depth)));
+    }
+  }
   if (u_spots > 0.0 && u_hasTex < 0.5) {
     float sat = max(max(v_col.r, v_col.g), v_col.b) - min(min(v_col.r, v_col.g), v_col.b);
     float m = smoothstep(0.08, 0.2, sat);           // tan coat only: the white belly and muzzle stay clean
@@ -122,6 +149,7 @@ void main(){
     float facing = smoothstep(0.2, 0.8, dot(n, V));
     lit += alb * vec3(1.6, 1.4, 0.8) * u_night * facing * 2.5;
   }
+  if (u_shell > 0.0) lit *= mix(0.7, 1.12, u_shellK);   // the coat is darker down among the hairs, lighter at the tips
   vec3 c = outColor(lit);
   c = mix(c, fogTint(v_wpos), fogObject(v_wpos, v_depth));
   fragColor = vec4(c, 1.0);
@@ -297,7 +325,10 @@ const Model* load(const std::string& path) {
   glEnableVertexAttribArray(3); glVertexAttribIPointer(3, 4, GL_UNSIGNED_BYTE, sizeof(Vtx), (void*)offsetof(Vtx, j));
   glEnableVertexAttribArray(4); glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, w));
   if (!UVs.empty()) {
-    std::string tp = path.substr(0, path.size() - 5) + "_tex.png";
+    std::string stem = path.substr(0, path.size() - 5);
+    bool lod = stem.size() > 4 && stem.compare(stem.size() - 4, 4, "_lod") == 0;
+    if (lod) stem.resize(stem.size() - 4);   // v1.1.12: a far LOD shares its model's coat texture
+    std::string tp = stem + "_tex.png";
     int tw = 0, th = 0;
     std::vector<uint8_t> px = assets::loadImageRGBA(tp, tw, th);
     if (!px.empty()) {
@@ -305,7 +336,10 @@ const Model* load(const std::string& path) {
       glBindBuffer(GL_ARRAY_BUFFER, res->uvbo);
       glBufferData(GL_ARRAY_BUFFER, UVs.size() * 4, UVs.data(), GL_STATIC_DRAW);
       glEnableVertexAttribArray(5); glVertexAttribPointer(5, 2, GL_FLOAT, GL_FALSE, 8, (void*)0);
-      res->tex = uploadTextureRGBA(px.data(), tw, th, true, false, false, true).id;
+      res->tex = uploadTextureRGBA(px.data(), tw, th, true, true, false, true).id;   // v1.1.12: BC1 (1/8 the memory)
+      int nw = 0, nh = 0;
+      std::vector<uint8_t> np = lod ? std::vector<uint8_t>() : assets::loadImageRGBA(stem + "_nrm.png", nw, nh);   // far LOD: no normal map
+      if (!np.empty()) res->nrm = uploadTextureRGBA(np.data(), nw, nh, true, false, false, true).id;
     }
   }
   glBindVertexArray(0);
@@ -316,7 +350,8 @@ const Model* load(const std::string& path) {
 }
 
 static Shader* g_cur = nullptr;
-static float g_white = 0, g_awet = 0;
+static float g_white = 0, g_awet = 0, g_fur = 0;
+void setFur(float k) { g_fur = k; }
 void setWhite(float w) { g_white = w; }
 void setWet(float w) { g_awet = w; }
 void beginDraw(bool shadow) {
@@ -334,11 +369,27 @@ void draw(const Model& m, const Pose& p, const Mat4& xf, bool) {
   glUniform1f(g_cur->loc("u_white"), g_white);
   glUniform1f(g_cur->loc("u_animWet"), g_awet);
   glUniform1f(g_cur->loc("u_hasTex"), m.tex ? 1.0f : 0.0f);
+  glUniform1f(g_cur->loc("u_hasNrm"), m.nrm ? 1.0f : 0.0f);
+  if (m.nrm) { glActiveTexture(GL_TEXTURE24); glBindTexture(GL_TEXTURE_2D, m.nrm); glActiveTexture(GL_TEXTURE0); glUniform1i(g_cur->loc("u_nrmTex"), 24); }
   if (m.tex) { glActiveTexture(GL_TEXTURE23); glBindTexture(GL_TEXTURE_2D, m.tex); glActiveTexture(GL_TEXTURE0); glUniform1i(g_cur->loc("u_tex"), 23); }
   glBindVertexArray(m.vao);
+  glUniform1f(g_cur->loc("u_shell"), 0.0f);
   glDrawElements(GL_TRIANGLES, m.nIdx, GL_UNSIGNED_INT, nullptr);
   gfx::drawCalls++;
   gfx::triangles += m.nIdx / 3;
+  if (g_fur > 0) {   // v1.1.16: fur shells on the nearest animals: 6 offset copies, strands cut out per layer
+    glUniform1f(g_cur->loc("u_furFreq"), 600.0f / std::max(1e-4f, m.height));
+    const int L = 6;
+    for (int i = 1; i <= L; i++) {
+      float k = (float)i / L;
+      glUniform1f(g_cur->loc("u_shell"), 0.016f * g_fur * k);
+      glUniform1f(g_cur->loc("u_shellK"), k);
+      glDrawElements(GL_TRIANGLES, m.nIdx, GL_UNSIGNED_INT, nullptr);
+      gfx::drawCalls++;
+      gfx::triangles += m.nIdx / 3;
+    }
+    glUniform1f(g_cur->loc("u_shell"), 0.0f);
+  }
   glBindVertexArray(0);
 }
 }  // namespace skinned

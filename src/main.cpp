@@ -811,6 +811,21 @@ int main(int argc, char** argv) {
     gen.join();
   }
   mem("terrain");
+  if (std::getenv("HW_SLOPESTAT")) {   // how much of each ring round the village is buildable (house rule: < 1.6 m rise over 4 m)
+    for (float r0 = 20; r0 < 220; r0 += 25) {
+      int ok = 0, n = 0, wet = 0;
+      for (int a = 0; a < 720; a++) for (int k = 0; k < 5; k++) {
+        float r = r0 + k * 5, an = a * 6.2832f / 720, x = std::cos(an) * r, z = std::sin(an) * r;
+        n++;
+        if (world::riverMask(x, z) > 0.02f || world::lakeAt(x, z, 2) >= 0) { wet++; continue; }
+        float h[5] = {world::getTerrainHeight(x, z), world::getTerrainHeight(x + 4, z), world::getTerrainHeight(x - 4, z), world::getTerrainHeight(x, z + 4), world::getTerrainHeight(x, z - 4)};
+        float mn = *std::min_element(h, h + 5), mx = *std::max_element(h, h + 5);
+        if (mx - mn <= 1.6f) ok++;
+      }
+      std::printf("SLOPE ring %3.0f-%3.0f m: buildable %4.1f%%  water %4.1f%%\n", r0, r0 + 25, 100.0f * ok / n, 100.0f * wet / n);
+    }
+    std::fflush(stdout);
+  }
   loadingFrame("Growing the forests...", 0.25f);
   std::vector<AssetRequest> reqs = forest::requiredFiles();
   for (auto& f : resources::requiredFiles()) {
@@ -997,6 +1012,14 @@ int main(int argc, char** argv) {
         {636, "", [=] { restoreSeason(1, 1, 18.6f); E.time = 18.6f; float ang = (18.6f - 6) / 24 * TAU; Vec3 sd = Vec3(std::cos(ang), std::sin(ang), -0.32f).normalized(); look(4, 18, std::atan2(-sd.x, -sd.z), 0.05f)(); }},
         {648, "sset", [=] {}},
         {605, "rock2", [=] { g_settings.undergrowthRadius = 0; forest::markDirty(); restoreSeason(0, 1, 10.5f); E.time = 10.5f; float rx = 40, rz = -60, rs = 1; forest::nearestRock(4, 30, rx, rz, rs); float x = rx - 1.2f * rs - 1.0f, z = rz - 1.0f * rs - 0.6f; look(x, z, std::atan2(-(rx - x), -(rz - z)), -0.5f)(); }},
+        {352, "", [=] { restoreSeason(2, 1, 10.0f); E.time = 10.0f; look(40, 60, 0.6f, 0.02f)(); }},
+        {354, "far1", [=] {}},
+        {356, "", [=] { restoreSeason(2, 1, 10.0f); E.time = 10.0f; look(-60, 40, 2.4f, 0.02f)(); }},
+        {358, "far2", [=] {}},
+        {362, "", [=] { restoreSeason(0, 1, 10.0f); E.time = 10.0f; look(62, 14, 1.5708f, -0.05f)(); }},
+        {364, "vfar", [=] {}},
+        {366, "", [=] { restoreSeason(0, 1, 10.0f); E.time = 10.0f; std::vector<float> t; forest::nearTrees(40, -60, 80, t, 3); float tx = t.size() ? t[0] : 40, tz = t.size() ? t[2] : -60; float x = tx + 1.6f, z = tz + 0.6f; look(x, z, std::atan2(-(tx - x), -(tz - z)), -0.1f)(); }},
+        {368, "barkclose", [=] {}},
         {370, "tclose", [=] { restoreSeason(0, 1, 11.0f); E.time = 11.0f; std::vector<float> t; forest::nearTrees(40, -60, 80, t, 1); float tx = t.size() ? t[0] : 40, tz = t.size() ? t[2] : -60; float x = tx + 7, z = tz + 2; look(x, z, std::atan2(-(tx - x), -(tz - z)), 0.3f)(); }},
         {385, "tclose2", [=] {}},
         {390, "tmid", [=] { std::vector<float> t; forest::nearTrees(40, -60, 80, t, 1); float tx = t.size() ? t[0] : 40, tz = t.size() ? t[2] : -60; float x = tx + 22, z = tz + 5; look(x, z, std::atan2(-(tx - x), -(tz - z)), 0.1f)(); }},
@@ -1796,7 +1819,7 @@ void main(){
     }
     if (test) {
       for (auto& s : shots)
-        if (s.frame == frames + 1) { s.setup(); if (const char* st = std::getenv("HW_SHOTTIME")) E.time = (float)std::atof(st); }
+        if (s.frame == frames + 1) { s.setup(); if (const char* st = std::getenv("HW_SHOTTIME")) E.time = (float)std::atof(st); if (const char* ss = std::getenv("HW_SHOTSEASON")) restoreSeason(std::atoi(ss), 2, E.time); }
     }
 
     glEndQuery(GL_TIME_ELAPSED);

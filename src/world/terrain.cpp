@@ -643,6 +643,16 @@ float naturalHeight(float x, float z) {
       h += roll * (swell + knoll + hollow);
     }
   }
+  {  // v1.1.17: room to grow: out to ~130 m round the settlement the land is eased into gentle rolling ground (the
+     // natural relief squeezed to a fifth, plus soft swells under 1 m), blending back to the wild slopes by ~260 m (a long blend: a short one made a steep ramp).
+     // The river cliff, rivers and paths are still cut into it afterwards.
+    float rr = hypot2(x, z);
+    float gk = 1 - sstep(rr, 130.0f, 260.0f);
+    if (gk > 0) {
+      float gentle = 0.1f + (h - 0.1f) * 0.2f + (valueNoise(x * 0.025f, z * 0.025f, 91) - 0.5f) * 1.6f * sstep(rr, SETTLEMENT_RADIUS + 4, SETTLEMENT_RADIUS + 30);
+      h = lerpf(h, gentle, gk * gk * (3 - 2 * gk));
+    }
+  }
   float cm = cliffMask(x, z);
   if (cm > 0) {
     const P2& hd = RIVER.head;

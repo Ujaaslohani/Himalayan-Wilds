@@ -15,9 +15,17 @@ Changes: decimated to 3.5K triangles, texture baked to vertex colours, walk/run/
 
 wolf.anim is converted from "wolf animated" (https://skfb.ly/o9ySP) by Paleo Modelist,
 licensed under Creative Commons Attribution 4.0 (http://creativecommons.org/licenses/by/4.0/).
-Changes: converted to the game's .anim format, subdivided to 15.5K triangles with smooth normals, texture baked to vertex colours, walk/gallop/attack/death clips added.
+Changes: converted to the game's .anim format, subdivided twice then decimated in Blender to 9K triangles with smooth normals (plus a 2.2K-triangle far LOD, wolf_lod.anim), texture baked to vertex colours, walk/gallop/attack/death clips added.
 
 leopard.anim is converted from "Leopard Animation Run" (https://skfb.ly/onD6r) by GremorySaiyan,
 licensed under Creative Commons Attribution 4.0 (http://creativecommons.org/licenses/by/4.0/).
-Changes: subdivided to 19.6K triangles with smooth normals, texture baked to vertex colours, standing pose and idle/walk/eat/attack/death clips added.
+Changes: subdivided twice then decimated in Blender to 10K triangles with smooth normals (plus a 2.4K-triangle far LOD, leopard_lod.anim), texture baked to vertex colours, standing pose and idle/walk/eat/attack/death clips added.
 - Leopard coat: assets/animals/leopard_tex.png is the model's own texture (Leopard Animation Run by GremorySaiyan, CC BY 4.0), background padded.
+- Leopard normal map: assets/animals/leopard_nrm.png is the model's own normal map (Leopard Animation Run by GremorySaiyan, CC BY 4.0), unchanged.
+
+v1.1.14 changes to boar, bear, stag_realistic and goat above (and to the CC0 Quaternius deer and stag): faces welded, colours
+smoothed across faces (sharp borders kept for eyes, noses, hooves), subdivided twice with Phong tessellation and
+re-decimated in Blender to 3.2K-5K triangles with smooth normals; each also has a far LOD (<name>_lod.anim, 900-1400
+triangles) made the same way. Skeletons and animations unchanged.
+
+v1.1.15: added clips Drink, Alert, Shake, Limp (and Howl for the wolf) to every model above, made by layering head/neck/body rotations onto the model's own Eating/Idle/Walk clips (tools/anim_clips.py). Bear: the bone tagged 'Head' was mid-spine and its grazing clip tipped the whole body; the real head bone is now tagged 'Head' and Eating is rebuilt from Idle (the original kept as 'EatingSrc').

@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
+#include <vector>
 #include "../platform/platform.h"
 
 const KindInfo KINDS[SK_COUNT] = {
@@ -681,6 +683,71 @@ std::string lookKey(StructureKind k, const Look& L) {
 }  // namespace
 bool modelBox(int kind, float b[4]) { return modelBoxImpl(kind, b); }
 
+// v1.1.15: baked ambient occlusion for buildings: corners, the underside of eaves, between planks and where the walls
+// meet the ground go soft-dark, the way Blender's AO bake shades a model, but computed when the model is built (every
+// house look is generated, so it can't be baked offline). The mesh is voxelised at 8 cm; each vertex sends 14 short
+// rays (<0.9 m) through the voxels over its hemisphere. ~10-30 ms per house; free at runtime (it's in the colours).
+static void bakeAO(MeshData& md) {
+  if (md.fmt != VFmt::P3C4 || md.vertexCount <= 0 || md.idx.empty()) return;
+  VtxP3C4* v = (VtxP3C4*)md.verts.data();
+  int nv = md.vertexCount;
+  Vec3 mn(1e9f, 1e9f, 1e9f), mx(-1e9f, -1e9f, -1e9f);
+  for (int i = 0; i < nv; i++) { Vec3 p(v[i].p[0], v[i].p[1], v[i].p[2]); mn = Vec3(std::min(mn.x, p.x), std::min(mn.y, p.y), std::min(mn.z, p.z)); mx = Vec3(std::max(mx.x, p.x), std::max(mx.y, p.y), std::max(mx.z, p.z)); }
+  const float VS = 0.08f;
+  mn = mn - Vec3(1, 0.1f, 1); mx = mx + Vec3(1, 1, 1);
+  int nx = (int)((mx.x - mn.x) / VS) + 1, ny = (int)((mx.y - mn.y) / VS) + 1, nz = (int)((mx.z - mn.z) / VS) + 1;
+  if ((long long)nx * ny * nz > 40000000LL) return;
+  std::vector<uint8_t> occ((size_t)nx * ny * nz, 0);
+  auto cell = [&](const Vec3& p) -> long long {
+    int x = (int)((p.x - mn.x) / VS), y = (int)((p.y - mn.y) / VS), z = (int)((p.z - mn.z) / VS);
+    if (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) return -1;
+    return ((long long)y * nz + z) * nx + x;
+  };
+  std::vector<Vec3> nrm(nv, Vec3(0, 0, 0));
+  for (size_t t = 0; t + 2 < md.idx.size(); t += 3) {
+    uint32_t ia = md.idx[t], ib = md.idx[t + 1], ic = md.idx[t + 2];
+    Vec3 a(v[ia].p[0], v[ia].p[1], v[ia].p[2]), b(v[ib].p[0], v[ib].p[1], v[ib].p[2]), c(v[ic].p[0], v[ic].p[1], v[ic].p[2]);
+    Vec3 fn = (b - a).cross(c - a);
+    nrm[ia] = nrm[ia] + fn; nrm[ib] = nrm[ib] + fn; nrm[ic] = nrm[ic] + fn;
+    // rasterise the triangle into the voxels (barycentric samples at < half a voxel)
+    float e = std::max({(b - a).length(), (c - a).length(), (c - b).length()});
+    int n = std::min(400, (int)(e / (VS * 0.5f)) + 1);
+    for (int i = 0; i <= n; i++)
+      for (int j = 0; j <= n - i; j++) {
+        Vec3 p = a + (b - a) * ((float)i / n) + (c - a) * ((float)j / n);
+        long long k = cell(p);
+        if (k >= 0) occ[(size_t)k] = 1;
+      }
+  }
+  // 14 directions over a hemisphere around +Z (cosine-weighted spiral), rotated onto each normal
+  Vec3 dirs[14];
+  for (int i = 0; i < 14; i++) {
+    float u = (i + 0.5f) / 14, r = std::sqrt(u), a = i * 2.39996f;
+    dirs[i] = Vec3(r * std::cos(a), r * std::sin(a), std::sqrt(1 - u));
+  }
+  float groundY = mn.y + 0.1f;
+  for (int i = 0; i < nv; i++) {
+    Vec3 n = nrm[i].lengthSq() > 1e-12f ? nrm[i].normalized() : Vec3(0, 1, 0);
+    Vec3 t = std::fabs(n.y) < 0.9f ? Vec3(0, 1, 0).cross(n).normalized() : Vec3(1, 0, 0).cross(n).normalized(), bt = n.cross(t);
+    Vec3 o = Vec3(v[i].p[0], v[i].p[1], v[i].p[2]) + n * (VS * 1.6f);
+    float occl = 0;
+    for (const Vec3& d0 : dirs) {
+      Vec3 d = t * d0.x + bt * d0.y + n * d0.z;
+      for (float s = VS; s < 0.9f; s += VS) {
+        Vec3 p = o + d * s;
+        long long k = cell(p);
+        bool hit = p.y < groundY || (k >= 0 && occ[(size_t)k]);
+        if (hit) { occl += 1.0f - s / 0.9f * 0.6f; break; }
+      }
+    }
+    float ao = 1.0f - occl / 14.0f;
+    float k = 0.5f + 0.5f * ao;   // never black: bounce light still reaches a corner
+    uint32_t c = v[i].c;
+    auto ch = [&](int sh) { float x = ((c >> sh) & 255) / 255.0f; x = x * x * k; return (uint32_t)(255 * std::sqrt(std::min(1.0f, x))); };   // colours are stored sqrt-encoded
+    v[i].c = ch(0) | (ch(8) << 8) | (ch(16) << 16) | (c & 0xff000000u);
+  }
+}
+
 const BuiltModel& structureModel(StructureKind kind, const Look& L) {
   std::string key = lookKey(kind, L);
   auto it = g_cache.find(key);
@@ -696,6 +763,7 @@ const BuiltModel& structureModel(StructureKind kind, const Look& L) {
         : decor(kind, L);
   auto e = std::make_unique<Entry>();
   e->data = o.s.build(false);
+  if (!std::getenv("HW_NOAO")) bakeAO(e->data);
   e->mesh = uploadMesh(e->data);
   e->model.data = &e->data;
   e->model.mesh = &e->mesh;

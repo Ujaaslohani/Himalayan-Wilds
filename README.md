@@ -92,6 +92,8 @@ The game autosaves to `%APPDATA%\HimalayanWilds\save.json` on Windows and `~/.lo
 
 ## Credits
 
+- Rocks, stumps, the fallen log and the hide-drying frame (assets/models/*.hwm) are original, made with Blender scripts in tools/ (blender_rocks.py, blender_wood.py, blender_hide.py). Extra animal clips (Drink, Alert, Shake, Limp, Howl) are generated from each model's own clips by tools/anim_clips.py; far LODs by tools/anim_lod.py.
+
 - "wolf animated" (https://skfb.ly/o9ySP) by Paleo Modelist, CC BY 4.0 (http://creativecommons.org/licenses/by/4.0/) -> assets/animals/wolf.anim (changes: see assets/animals/LICENSE-Sketchfab.txt)
 - "Leopard Animation Run" (https://skfb.ly/onD6r) by GremorySaiyan, CC BY 4.0 (http://creativecommons.org/licenses/by/4.0/) -> assets/animals/leopard.anim (changes: see assets/animals/LICENSE-Sketchfab.txt)
 

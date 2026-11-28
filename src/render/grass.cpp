@@ -1,3 +1,4 @@
+#include "../game/engine.h"
 #include <cstdlib>
 #include <cstdio>
 #include "../assets/assets.h"
@@ -734,7 +735,23 @@ void draw() {
     if (ri == 0) {
       float tr[24 * 3] = {};
       const Vec3& cp = render::cam.pos;
-      int n = wildlife::nearPositions(cp.x, cp.z, 30, tr, 8);
+      // v1.1.16: you push the grass aside too, and it rises again slowly behind you (a short trail of
+      // flattened spots that shrink back over ~6 s)
+      int n = 0;
+      {
+        struct TP { float x, z, t; };
+        static std::vector<TP> trail;
+        const Vec3& pp = E.player.pos;
+        float now = (float)E.clock;
+        if (trail.empty() || std::hypot(pp.x - trail.back().x, pp.z - trail.back().z) > 0.9f) trail.push_back({pp.x, pp.z, now});
+        while (!trail.empty() && now - trail.front().t > 6.0f) trail.erase(trail.begin());
+        tr[0] = pp.x; tr[1] = pp.z; tr[2] = 0.55f; n = 1;
+        for (int k = (int)trail.size() - 2; k >= 0 && n < 3; k--) {
+          float age = now - trail[k].t;
+          tr[n * 3] = trail[k].x; tr[n * 3 + 1] = trail[k].z; tr[n * 3 + 2] = 0.55f * (1 - age / 6.0f); n++;
+        }
+      }
+      n += wildlife::nearPositions(cp.x, cp.z, 30, tr + n * 3, 8 - n);
       n += village::nearPositions(cp.x, cp.z, 30, tr + n * 3, 8 - n);
       float u[32] = {};
       for (int i = 0; i < n && i < 8; i++) { u[i * 4] = tr[i * 3]; u[i * 4 + 1] = tr[i * 3 + 1]; u[i * 4 + 2] = tr[i * 3 + 2]; }

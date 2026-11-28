@@ -9,6 +9,8 @@
 #include "../models/models.h"
 #include "../world/terrain.h"
 #include "../world/forest.h"
+#include "../render/envmap.h"
+#include "season.h"
 #include "../render/sky.h"
 static float sky_rain() { return sky::rainAmount(); }
 #include <cmath>
@@ -45,6 +47,40 @@ void main(){
   if (r > 1.0) discard;
   float lum = 0.12 + 0.5 * u_daylight;
   fragColor = vec4(vec3(0.62, 0.62, 0.64) * lum, v_a * 0.22 * (1.0 - r));
+}
+)";
+// v1.1.16: autumn leaves drifting down under the trees: each a small tumbling sprite (oval leaf with a midrib),
+// flipping between its lit face and its darker back as it turns, carried sideways by the wind
+const char* LEAF_VS = R"(
+uniform vec4 u_lf[48];   // xyz, w = phase (w < -50: unused)
+out float v_ph;
+out float v_k;
+void main(){
+  vec4 f = u_lf[gl_VertexID];
+  if (f.w < -50.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; v_ph = 0.0; v_k = 0.0; return; }
+  v_ph = f.w; v_k = fract(float(gl_VertexID) * 0.618);
+  vec4 mv = u_view * vec4(f.xyz, 1.0);
+  gl_Position = u_proj * mv;
+  gl_PointSize = clamp(0.07 * 900.0 / max(-mv.z, 0.2) * (u_viewH / 900.0), 1.5, 40.0);
+}
+)";
+const char* LEAF_FS = R"(
+in float v_ph;
+in float v_k;
+out vec4 fragColor;
+void main(){
+  vec2 q = gl_PointCoord * 2.0 - 1.0;
+  float a = v_ph * 2.3, c = cos(a), s = sin(a);
+  q = vec2(c * q.x - s * q.y, s * q.x + c * q.y);
+  float flip = abs(cos(v_ph * 1.7));        // seen edge-on as it tumbles
+  q.x /= max(flip, 0.15);
+  if (dot(q * vec2(1.0, 0.55), q * vec2(1.0, 0.55)) > 0.42) discard;
+  vec3 col = mix(vec3(0.62, 0.22, 0.05), vec3(0.78, 0.5, 0.08), v_k);
+  col = mix(col, vec3(0.42, 0.26, 0.12), step(0.8, v_k));
+  col *= 0.7 + 0.45 * flip;
+  col *= 1.0 - 0.35 * (1.0 - smoothstep(0.0, 0.06, abs(q.x)));   // midrib
+  vec3 lit = col * (u_hemiSky.rgb * 0.6 + u_sunCol.rgb * 0.5 * max(u_sunDir.y, 0.0) + 0.05);
+  fragColor = vec4(outColor(lit), 1.0);
 }
 )";
 // v1.1.11: fireflies on warm nights (blinking green-gold glows) and midge swarms by water at dusk (tiny dark specks)
@@ -628,6 +664,49 @@ void drawTransparent() {
     }
     glDepthMask(GL_TRUE);
   }
+  {  // v1.1.16: falling leaves in autumn, under the canopy round the player
+    struct Leaf { Vec3 p; float vy, ph, sp; };
+    static std::vector<Leaf> leaves;
+    static double lastT = E.clock;
+    float dt = std::min(0.1f, (float)(E.clock - lastT)); lastT = E.clock;
+    const Vec3& P = E.player.pos;
+    float aut = season.autumn * (1 - std::min(1.0f, season.snow * 2));
+    int want = (int)(48 * aut * (0.5f + 0.5f * std::min(1.5f, wind.strength) / 1.5f));
+    static unsigned seed = 1234567u;
+    auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) / 16777216.0f; };
+    for (size_t i = 0; i < leaves.size();) {
+      Leaf& l = leaves[i];
+      l.ph += dt * l.sp;
+      l.p.y -= l.vy * dt * (0.7f + 0.5f * std::fabs(std::sin(l.ph * 1.7f)));   // flat-on it floats, edge-on it drops
+      l.p.x += (std::sin(l.ph) * 0.6f + wind.dirX * wind.strength * 0.9f) * dt;
+      l.p.z += (std::cos(l.ph * 0.8f) * 0.6f + wind.dirZ * wind.strength * 0.9f) * dt;
+      float g = world::getTerrainHeight(l.p.x, l.p.z);
+      if (l.p.y < g + 0.03f || std::hypot(l.p.x - P.x, l.p.z - P.z) > 22) { leaves[i] = leaves.back(); leaves.pop_back(); } else i++;
+    }
+    for (int tries = 0; tries < 6 && (int)leaves.size() < want; tries++) {
+      float a = rnd() * 6.283f, r = 2 + rnd() * 16;
+      float x = P.x + std::cos(a) * r, z = P.z + std::sin(a) * r;
+      if (envmap::canopyAt(x, z) < 0.25f) continue;
+      leaves.push_back({Vec3(x, world::getTerrainHeight(x, z) + 3 + rnd() * 7, z), 0.5f + rnd() * 0.5f, rnd() * 6.28f, 1.5f + rnd() * 2.5f});
+    }
+    if (!leaves.empty()) {
+      float u[48 * 4];
+      for (int i = 0; i < 48; i++) {
+        if (i < (int)leaves.size()) { u[i * 4] = leaves[i].p.x; u[i * 4 + 1] = leaves[i].p.y; u[i * 4 + 2] = leaves[i].p.z; u[i * 4 + 3] = leaves[i].ph; }
+        else u[i * 4 + 3] = -99;
+      }
+      static GLuint vao = 0;
+      if (!vao) glGenVertexArrays(1, &vao);
+      Shader& ls = render::program("leaves_fall", LEAF_VS, LEAF_FS);
+      glUniform4fv(glGetUniformLocation(ls.prog, "u_lf"), 48, u);
+      glDisable(GL_BLEND);
+      glEnable(GL_PROGRAM_POINT_SIZE);
+      glBindVertexArray(vao);
+      glDrawArrays(GL_POINTS, 0, (int)leaves.size());
+      gfx::drawCalls++;
+      glEnable(GL_BLEND);
+    }
+  }
   {  // v1.1.11: fireflies (warm, dry nights, in the grass and at the forest edge) and midges (over water, at dusk)
     const Vec3& P = E.player.pos;
     float warm = std::max(0.0f, 1.0f - season.snow * 2 - season.autumn * 0.8f);
@@ -687,9 +766,9 @@ void drawTransparent() {
         float x = t[i], z = t[i + 2];
         unsigned h = (unsigned)(int)std::floor(x * 3.1f) * 2654435761u ^ (unsigned)(int)std::floor(z * 5.7f) * 40503u;
         if ((h % 100) > 35) continue;
-        float ang = (h % 628) / 100.0f, off = 0.55f + 0.25f * t[i + 3];
+        float ang = (h % 628) / 100.0f, off = 0.2f * t[i + 3] + 0.3f;   // v1.1.17: one edge against the bark, spanning outward
         float wx = x + std::cos(ang) * off, wz = z + std::sin(ang) * off;
-        u[n * 4] = wx; u[n * 4 + 1] = world::getTerrainHeight(wx, wz) + 0.9f + (h % 7) * 0.1f; u[n * 4 + 2] = wz; u[n * 4 + 3] = ang + 1.5708f; n++;
+        u[n * 4] = wx; u[n * 4 + 1] = world::getTerrainHeight(wx, wz) + 0.9f + (h % 7) * 0.1f; u[n * 4 + 2] = wz; u[n * 4 + 3] = ang; n++;   // web plane contains the radial direction (was tangent: it floated beside the trunk)
       }
     if (n) {
       for (int i = n; i < 12; i++) u[i * 4 + 3] = -99;

@@ -1,3 +1,6 @@
+#include "season.h"
+#include <unordered_set>
+#include <unordered_map>
 #include "../assets/bakeao.h"
 #include "../render/envmap.h"
 #include "events.h"
@@ -752,7 +755,50 @@ void initRender() {
   glBindVertexArray(0);
 }
 
-struct StructCluster { Mesh mesh; Vec3 mn, mx; };
+struct StructCluster { Mesh mesh, lod; Vec3 mn, mx; };
+// v1.1.14: far version of a village block by vertex clustering on a 0.3 m grid: planks, shingles, rails and trim
+// merge into their walls and roofs (flat-shaded anyway); used past 55 m where they are a few pixels
+static MeshData clusterLod(const MeshData& md, float cell) {
+  MeshData o; o.fmt = VFmt::P3C4; o.bmin = md.bmin; o.bmax = md.bmax;
+  const VtxP3C4* v = (const VtxP3C4*)md.verts.data();
+  std::unordered_map<long long, int> cellIx;
+  std::vector<double> acc;   // x y z r g b a n per output vertex
+  std::vector<int> remap(md.vertexCount);
+  for (int i = 0; i < md.vertexCount; i++) {
+    long long kx = (long long)std::floor(v[i].p[0] / cell), ky = (long long)std::floor(v[i].p[1] / cell), kz = (long long)std::floor(v[i].p[2] / cell);
+    long long k = (kx * 73856093LL) ^ (ky * 19349663LL) ^ (kz * 83492791LL);
+    auto it = cellIx.find(k);
+    int id;
+    if (it == cellIx.end()) { id = (int)(acc.size() / 8); cellIx.emplace(k, id); acc.resize(acc.size() + 8, 0.0); } else id = it->second;
+    double* a = &acc[(size_t)id * 8];
+    a[0] += v[i].p[0]; a[1] += v[i].p[1]; a[2] += v[i].p[2];
+    for (int c = 0; c < 4; c++) a[3 + c] += (v[i].c >> (8 * c)) & 255;
+    a[7] += 1;
+    remap[i] = id;
+  }
+  int nv = (int)(acc.size() / 8);
+  o.verts.resize((size_t)nv * sizeof(VtxP3C4));
+  VtxP3C4* ov = (VtxP3C4*)o.verts.data();
+  for (int i = 0; i < nv; i++) {
+    double* a = &acc[(size_t)i * 8]; double n = a[7];
+    ov[i].p[0] = (float)(a[0] / n); ov[i].p[1] = (float)(a[1] / n); ov[i].p[2] = (float)(a[2] / n);
+    uint32_t c = 0; for (int q = 0; q < 4; q++) c |= (uint32_t)std::min(255.0, a[3 + q] / n + 0.5) << (8 * q);
+    ov[i].c = c;
+  }
+  o.vertexCount = nv;
+  std::unordered_set<unsigned long long> seen;
+  for (size_t t = 0; t + 2 < md.idx.size(); t += 3) {
+    int a = remap[md.idx[t]], b = remap[md.idx[t + 1]], c = remap[md.idx[t + 2]];
+    if (a == b || b == c || a == c) continue;
+    int lo = std::min({a, b, c}), hi = std::max({a, b, c}), mid = a + b + c - lo - hi;
+    unsigned long long key = ((unsigned long long)lo * 1000003ULL + (unsigned long long)mid) * 1000033ULL + (unsigned long long)hi;
+    // keep both windings of a doubled face; drop exact repeats
+    unsigned long long wk = key * 2 + ((a == lo && b == mid) || (b == lo && c == mid) || (c == lo && a == mid) ? 1 : 0);
+    if (!seen.insert(wk).second) continue;
+    o.idx.push_back(a); o.idx.push_back(b); o.idx.push_back(c);
+  }
+  return o;
+}
 static std::vector<StructCluster> g_clusters;  // structures merged per 24 m block: few draws, but culled by frustum and ridges
 static void rebuildStructures() {
   sky::invalidateStaticShadow();
@@ -783,7 +829,7 @@ static void rebuildStructures() {
   }
   for (auto& b : g_structBatches) b->batch.upload();
   // merge every placed structure into one static mesh: one draw call for the whole village instead of one per style
-  for (auto& c : g_clusters) c.mesh.destroy();
+  for (auto& c : g_clusters) { c.mesh.destroy(); c.lod.destroy(); }
   g_clusters.clear();
   std::map<long long, MeshData> blocks;
   bool okAll = true;
@@ -824,7 +870,13 @@ static void rebuildStructures() {
     md.vertexCount += t.vertexCount;
   }
   if (okAll && !blocks.empty()) {
-    for (auto& kv : blocks) if (kv.second.vertexCount > 0) g_clusters.push_back({uploadMesh(kv.second), kv.second.bmin, kv.second.bmax});
+    size_t full = 0, far = 0;
+    for (auto& kv : blocks) if (kv.second.vertexCount > 0) {
+      MeshData l = clusterLod(kv.second, 0.3f);
+      full += kv.second.idx.size() / 3; far += l.idx.size() / 3;
+      g_clusters.push_back({uploadMesh(kv.second), uploadMesh(l), kv.second.bmin, kv.second.bmax});
+    }
+    std::printf("village blocks: %zu, %zu tris near, %zu far\n", g_clusters.size(), full, far); std::fflush(stdout);
   }
 }
 
@@ -835,7 +887,12 @@ void drawStructures() {
     Shader& s = render::object(VFmt::P3C4, IM_NONE, SeasonKind::Build, OF_WIND);
     render::setModel(s, Mat4());
     for (auto& c : g_clusters)
-      if (render::cam.box(c.mn, c.mx) && forest::horizonVisible(c.mn, c.mx) && render::hizVisible(c.mn, c.mx)) c.mesh.draw();  // off-screen or behind a ridge: skipped
+      if (render::cam.box(c.mn, c.mx) && forest::horizonVisible(c.mn, c.mx) && render::hizVisible(c.mn, c.mx)) {  // off-screen or behind a ridge: skipped
+        Vec3 cc = (c.mn + c.mx) * 0.5f, e = (c.mx - c.mn) * 0.5f, d = render::cam.pos - cc;
+        float ox = std::max(0.0f, std::fabs(d.x) - e.x), oz = std::max(0.0f, std::fabs(d.z) - e.z);
+        static const float lodD = std::getenv("HW_HOUSELOD") ? (float)std::atof(std::getenv("HW_HOUSELOD")) : 35.0f;
+        (ox * ox + oz * oz > lodD * lodD && c.lod.valid() ? c.lod : c.mesh).draw();
+      }
     return;
   }
   render::object(VFmt::P3C4, IM_FULL, SeasonKind::Build, OF_WIND);

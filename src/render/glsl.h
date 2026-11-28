@@ -85,7 +85,18 @@ vec3 ptexWood(vec3 wp, inout vec3 n, float scale, float bumpK){
 uniform sampler2D u_rockB;  // Rock030 (dark, mossy)
 uniform sampler2D u_rockC;  // Rock060 (grey, veined)
 float g_rockVar = 0.0;      // 0 granite (default), 1 dark mossy, 2 grey: picked per rock in the object shader
+float g_barkH = 0.5, g_barkK = 0.0;
+float g_frostSpark = 0.0;
+float g_wetRock = 0.0;   // v1.1.16: waterline wetness (glossy highlight)   // v1.1.16: frost amount on this fragment (for the ice-crystal glints)   // v1.1.12: bark relief (set from the photo in the fragment shader)
 vec4 rockAlb(vec2 uv){ return g_rockVar < 0.5 ? texture(u_ptexA, uv) : g_rockVar < 1.5 ? texture(u_rockB, uv * 0.7) : texture(u_rockC, uv * 0.7); }
+// v1.1.12: the dark and grey rocks used the granite's normal map (bumps that didn't match their photos); now their
+// relief comes from their own photo: luminance slope from two neighbouring taps, cavity from how dark the texel is
+vec3 rockNT(vec2 uv, vec3 a){
+  if (g_rockVar < 0.5) { vec4 b = texture(u_ptexN, uv); return vec3(b.xy * 2.0 - 1.0, b.b); }
+  const vec3 L = vec3(0.3, 0.5, 0.2);
+  float h0 = dot(a, L), hx = dot(rockAlb(uv + vec2(0.0025, 0.0)).rgb, L), hy = dot(rockAlb(uv + vec2(0.0, 0.0025)).rgb, L);
+  return vec3(clamp(vec2(h0 - hx, h0 - hy) * 9.0, -1.0, 1.0), clamp(0.35 + h0 * 1.6, 0.0, 1.0));
+}
 vec3 ptexRock(vec3 wp, inout vec3 n, float scale, float bumpK){
   vec3 w = pow(abs(n), vec3(4.0)); w /= (w.x + w.y + w.z);
   w *= step(0.03, w); w /= (w.x + w.y + w.z);  // skip projections that would add under 3%: 2 reads instead of 6 on most faces
@@ -96,9 +107,9 @@ vec3 ptexRock(vec3 wp, inout vec3 n, float scale, float bumpK){
   vec3 alb = vec3(0.0);
   float cav = 0.0;
   vec3 dn = vec3(0.0);
-  if (w.x > 0.0) { vec4 a = rockAlb(ux), b = texture(u_ptexN, ux); vec2 t = b.xy * 2.0 - 1.0; alb += a.rgb * w.x; cav += b.b * w.x; dn += vec3(0.0, t.y, t.x) * w.x; }
-  if (w.y > 0.0) { vec4 a = rockAlb(uy), b = texture(u_ptexN, uy); vec2 t = b.xy * 2.0 - 1.0; alb += a.rgb * w.y; cav += b.b * w.y; dn += vec3(t.x, 0.0, t.y) * w.y; }
-  if (w.z > 0.0) { vec4 a = rockAlb(uz), b = texture(u_ptexN, uz); vec2 t = b.xy * 2.0 - 1.0; alb += a.rgb * w.z; cav += b.b * w.z; dn += vec3(t.x, t.y, 0.0) * w.z; }
+  if (w.x > 0.0) { vec4 a = rockAlb(ux); vec3 tc = rockNT(ux, a.rgb); alb += a.rgb * w.x; cav += tc.z * w.x; dn += vec3(0.0, tc.y, tc.x) * w.x; }
+  if (w.y > 0.0) { vec4 a = rockAlb(uy); vec3 tc = rockNT(uy, a.rgb); alb += a.rgb * w.y; cav += tc.z * w.y; dn += vec3(tc.x, 0.0, tc.y) * w.y; }
+  if (w.z > 0.0) { vec4 a = rockAlb(uz); vec3 tc = rockNT(uz, a.rgb); alb += a.rgb * w.z; cav += tc.z * w.z; dn += vec3(tc.x, tc.y, 0.0) * w.z; }
   n = normalize(n + dn * bumpK);
   return alb * 2.0 * mix(0.55, 1.05, cav);
 }
@@ -683,8 +694,9 @@ vec3 seasonColor(vec3 sc, vec3 wp, float ny, float seed){
 )";
 
 static const char* OBJECT_FS = R"(
-#if defined(K_ROCK)
+#if defined(K_ROCK) || defined(K_BARK)
 uniform sampler2DArray u_ground;   // photo ground layers (unit 20): rocks blend into the soil at their foot
+uniform sampler2D u_waterLv;       // v1.1.16: water surface map (unit 21): r = height, g = lake/river mask
 #endif
 in vec3 v_wpos;
 in vec4 v_col;
@@ -748,6 +760,16 @@ void main(){
     vec4 t = texture(u_tex, v_uv);
     base.rgb *= srgbToLinear(t.rgb);
     base.a = t.a;
+#if defined(K_BARK) && !defined(CAPTURE) && !defined(SHADOW_PASS)
+    // v1.1.12: relief from the bark photo itself: the plates are bright, the furrows dark, so (detail luminance minus the
+    // blurred local average from a low mip) is a height field that matches the picture exactly. No extra texture.
+    if (v_depth < 18.0) {
+      float lumF = dot(texture(u_tex, v_uv, 1.2).rgb, vec3(0.3, 0.5, 0.2));   // a mip softer than the colour: no 2x2-block speckle in the bump
+      float lumB = dot(textureLod(u_tex, v_uv, 4.5).rgb, vec3(0.3, 0.5, 0.2));
+      g_barkH = clamp((lumF - lumB) * 2.2 + 0.5, 0.0, 1.0);
+      g_barkK = 1.0 - smoothstep(10.0, 18.0, v_depth);
+    }
+#endif
   }
 #endif
 #ifdef CUTOUT
@@ -824,9 +846,22 @@ void main(){
     float bd = 1.0 - smoothstep(11.0, 20.0, v_depth);
     if (bd > 0.001) {
       vec3 nk = n;
-      vec3 aw = ptexWood(v_wpos * vec3(1.0, 0.4, 1.0), nk, 1.7, 1.5);
-      float furrow = smoothstep(0.75, 1.15, dot(aw, vec3(0.3333)));
-      base.rgb *= mix(vec3(1.0), aw * mix(0.68, 1.2, furrow), bd);
+      // bump from the photo-derived height (screen-space derivative bump: no tangents, no extra taps); derivatives
+      // are taken outside any branch so they stay defined
+      vec3 dpx = dFdx(v_wpos), dpy = dFdy(v_wpos);
+      float hs = g_barkH * 0.035;   // furrows ~3.5 cm deep
+      float dhx = dFdx(hs), dhy = dFdy(hs);
+      if (g_barkK > 0.0) {
+        vec3 r1 = cross(dpy, n), r2 = cross(n, dpx);
+        float det = dot(dpx, r1);
+        vec3 grad = sign(det) * (dhx * r1 + dhy * r2);
+        nk = normalize(mix(n, normalize(abs(det) * n - grad * 1.0), g_barkK));
+        base.rgb *= mix(1.0, mix(0.55, 1.08, smoothstep(0.2, 0.75, g_barkH)), g_barkK);   // deep furrows hold shadow
+      } else {
+        vec3 aw = ptexWood(v_wpos * vec3(1.0, 0.4, 1.0), nk, 1.7, 1.5);
+        float furrow = smoothstep(0.75, 1.15, dot(aw, vec3(0.3333)));
+        base.rgb *= mix(vec3(1.0), aw * mix(0.68, 1.2, furrow), bd);
+      }
       // lichen: small, soft flecks that tint the bark itself (so they dim with the light), not fixed-colour blobs
       float lich = smoothstep(0.58, 0.78, vnoise(vec2(v_wpos.x + v_wpos.z, v_wpos.y) * 9.0)) * bd * (1.0 - u_snow);
       base.rgb *= mix(vec3(1.0), vec3(1.12, 1.16, 1.0), lich * 0.5);
@@ -834,7 +869,7 @@ void main(){
       float moss = smoothstep(0.5, 0.75, vnoise(v_wpos.xz * 1.3 + v_wpos.y * 0.5)) * smoothstep(-0.1, 0.7, -n.z) * bd * (1.0 - u_snow);   // v1.1.4: moss and lichen on the north (shady) side
       base.rgb = mix(base.rgb, dot(base.rgb, vec3(0.5)) * vec3(0.55, 1.0, 0.3) + vec3(0.006, 0.016, 0.0), moss * 0.6);
     // v1.1.4: hoar frost clinging to the north side of the trunk on cold mornings
-    base.rgb = mix(base.rgb, vec3(0.7, 0.74, 0.78), smoothstep(-0.1, 0.6, -n.z) * smoothstep(0.1, 0.6, u_sunDir.x) * clamp(u_autumn * 0.4 + u_snow * 0.8, 0.0, 0.7) * (1.0 - u_rain) * smoothstep(0.35, 0.6, vnoise(v_wpos.xz * 4.0 + v_wpos.y * 3.0)));
+    base.rgb = mix(base.rgb, vec3(0.7, 0.74, 0.78), smoothstep(-0.1, 0.6, -n.z) * smoothstep(0.1, 0.6, u_sunDir.x) * smoothstep(0.15, 0.35, u_daylight) * clamp(u_autumn * 0.4 + u_snow * 0.8, 0.0, 0.7) * (1.0 - u_rain) * smoothstep(0.35, 0.6, vnoise(v_wpos.xz * 4.0 + v_wpos.y * 3.0)));
     }
   }
 #endif
@@ -861,9 +896,23 @@ void main(){
     {  // v1.1.4: lichen crusts (pale grey-green rosettes) and morning frost on the shaded north faces of rocks
       float lich = smoothstep(0.62, 0.7, vnoise(v_wpos.xz * 2.7 + v_wpos.y * 2.1)) * smoothstep(-0.2, 0.6, -n.z) * (1.0 - u_snow) * (1.0 - moss);
       base.rgb = mix(base.rgb, vec3(0.42, 0.46, 0.36), lich * 0.55);
-      base.rgb = mix(base.rgb, vec3(0.72, 0.76, 0.8), smoothstep(-0.1, 0.6, -n.z) * smoothstep(0.1, 0.6, u_sunDir.x) * clamp(u_autumn * 0.4 + u_snow * 0.8, 0.0, 0.7) * (1.0 - u_rain) * 0.7);
+      base.rgb = mix(base.rgb, vec3(0.72, 0.76, 0.8), smoothstep(-0.1, 0.6, -n.z) * smoothstep(0.1, 0.6, u_sunDir.x) * smoothstep(0.15, 0.35, u_daylight) * clamp(u_autumn * 0.4 + u_snow * 0.8, 0.0, 0.7) * (1.0 - u_rain) * 0.7);
     }
 #ifndef SHADOW_PASS
+    {  // v1.1.16: wet at the waterline: stone in or beside a river darkens and glistens from the surface up to a
+       // ragged splash line (higher where the water is fast), with a thin pale tide mark of dried silt just above
+      vec2 wv = textureLod(u_waterLv, envUV(v_wpos.xz), 0.0).rg;
+      if (wv.g > 0.05) {
+        float dh = v_wpos.y - wv.r;
+        float splash = 0.25 + 0.35 * vnoise(v_wpos.xz * 2.3 + v_wpos.y * 3.0);
+        float wetL = (1.0 - smoothstep(splash * 0.6, splash, dh)) * step(-2.0, dh) * smoothstep(0.05, 0.4, wv.g);
+        base.rgb *= 1.0 - 0.45 * wetL;
+        base.rgb = mix(base.rgb, base.rgb * vec3(0.85, 1.0, 0.8), wetL * 0.4 * step(dh, 0.0));   // a green algae film below the surface
+        g_wetRock = wetL;
+        float tide = smoothstep(splash, splash + 0.05, dh) * (1.0 - smoothstep(splash + 0.05, splash + 0.14, dh)) * smoothstep(0.05, 0.4, wv.g);
+        base.rgb = mix(base.rgb, vec3(0.62, 0.6, 0.55), tide * 0.35);
+      }
+    }
     // ground blend: the lowest ~0.4-1.1 m of a rock takes on the soil it sits in (ragged, noise-driven edge),
     // its normal tips up so it is lit like the ground, and a dark crease marks where stone meets earth.
     // Works the same for one boulder or a pile: each stone's foot blends into the ground, not into its neighbour.
@@ -896,6 +945,17 @@ void main(){
   float wetK = u_wet * (1.0 - u_snow) * mix(0.55 + 0.45 * smoothstep(0.3, 0.7, vnoise(vec2(v_wpos.x + v_wpos.z, v_wpos.y * 0.15) * 2.0)), 1.0, smoothstep(0.2, 0.8, n.y));  // runs streak down vertical faces
   sc *= 1.0 - 0.38 * wetK;  // rain-soaked surfaces darken
   sc = mix(sc, sc * sc * 3.0, 0.15 * wetK);   // and their colour deepens
+#if defined(K_BUILD) || defined(K_BARK) || defined(K_ROCK)
+  {  // v1.1.16: hoar frost on roofs, logs, stumps and stone tops on cold clear mornings; it burns off as the sun climbs
+     // (shaded north faces keep it a little longer)
+    float morning = smoothstep(0.0, 0.25, u_sunDir.x) * (1.0 - smoothstep(0.25, 0.6, u_sunDir.y)) * smoothstep(0.15, 0.35, u_daylight);   // v1.1.17: at night the key light is the moon: no frost glints off it
+    float cold = clamp(u_autumn * 0.9 + u_spring * 0.5 + u_snow * 0.6, 0.0, 1.0) * (1.0 - u_rain) * (1.0 - smoothstep(0.5, 0.8, u_snow));
+    float up = smoothstep(0.3, 0.75, n.y) + 0.3 * smoothstep(-0.1, 0.6, -n.z) * (1.0 - smoothstep(0.3, 0.9, abs(n.y)));
+    float fr = morning * cold * up * g_outdoor * mix(0.45, 1.0, vnoise(v_wpos.xz * 13.0 + v_wpos.y * 7.0)) * mix(0.75, 1.0, vnoise(v_wpos.xz * 0.9));   // a thin even rime with a fine grain, not patches
+    sc = mix(sc, vec3(0.74, 0.78, 0.84), fr * 0.5);
+    g_frostSpark = fr;
+  }
+#endif
 #endif
 #ifdef DEFERRED
   {
@@ -938,6 +998,14 @@ void main(){
 #endif
 #endif
   vec3 lit = lambert(sc, n, sh) + u_emissive.rgb * sc + max(u_emissive.a, 0.0) * vec3(1.0, 0.78, 0.42);
+  if (g_wetRock > 0.01) { vec3 Vw = normalize(u_camPos - v_wpos); lit += u_sunCol.rgb * pow(max(dot(reflect(-u_sunDir.xyz, n), Vw), 0.0), 50.0) * 0.6 * g_wetRock * sh + u_hemiSky.rgb * 0.05 * g_wetRock; }
+  if (g_frostSpark > 0.01) {   // frost crystals catching the low sun: sparse, view-dependent glints
+    vec3 cell = floor(v_wpos * 55.0);
+    float h = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+    vec3 Vg = normalize(u_camPos - v_wpos);
+    float tw = fract(h * 13.0 + dot(Vg, vec3(7.0, 11.0, 5.0)));
+    lit += u_sunCol.rgb * step(0.985, h) * step(0.6, tw) * g_frostSpark * sh * 2.0 * (1.0 - smoothstep(8.0, 25.0, v_depth));
+  }
 #if !defined(CUTOUT) && !defined(CAPTURE) && !defined(SHADOW_PASS)
   if (wetK > 0.01) {
     vec3 Vw = normalize(u_camPos - v_wpos);

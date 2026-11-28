@@ -10,3 +10,4 @@ CC0 1.0 Universal (CC0 1.0)
 Public Domain Dedication
 https://creativecommons.org/publicdomain/zero/1.0/
 
+v1.1.14: deer.anim and stag.anim were smoothed, re-decimated in Blender and given a far LOD (<name>_lod.anim); see LICENSE-Sketchfab.txt.

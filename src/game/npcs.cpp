@@ -1,3 +1,5 @@
+#include <functional>
+#include "season.h"
 #include "npcs.h"
 #include "village.h"
 #include "../render/mhuman.h"

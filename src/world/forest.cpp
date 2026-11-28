@@ -647,7 +647,7 @@ float impostorNearS(float ds) {
 }
 float midNear() { return midNearS(effScale()); }
 float impostorNear() { return impostorNearS(effScale()); }
-float canopyNear() { return std::min(HAZE_CULL - CANOPY_BAND, clampf(78 * g_settings.drawDist(), 145, 235)) * (1.0f - 0.25f * sky::rainAmount()); }  // 0.9.54: merged crowns take over at ~120 m (were ~280 m), billboards only 60-120 m  // rain: far canopy ends sooner (hidden in the fog)
+float canopyNear() { if (const char* e = std::getenv("HW_CANOPYNEAR")) return (float)std::atof(e); return std::min(HAZE_CULL - CANOPY_BAND, clampf(78 * g_settings.drawDist(), 145, 235)) * (1.0f - 0.25f * sky::rainAmount()); }  // 0.9.54: merged crowns take over at ~120 m (were ~280 m), billboards only 60-120 m  // rain: far canopy ends sooner (hidden in the fog)
 float impostorOuter() { return canopyNear() + CANOPY_BAND; }
 
 struct LodCfg { float mid, imp, outer; bool canopy; };
@@ -1909,6 +1909,7 @@ void main(){
 )";
 
 const char* CANOPY_FS = R"(
+float g_clump = 0.6;
 in vec3 v_wpos;
 in vec4 v_c;
 in vec3 v_n;
@@ -1949,8 +1950,21 @@ void main(){
   vec2 cq = v_wpos.xz * 0.28;
   float crown = vnoise(cq);   // one noise tap (was 6): ~half the far-canopy pixel cost
   vec3 n = normalize(v_n);
+  {  // v1.1.17: leafy, ragged outlines: near the silhouette (surface turning away from the eye) clumps of the crown
+     // are cut away, so the edges break up against the sky instead of drawing a clean polygon (trunks excluded)
+    float edge = 1.0 - abs(dot(n, normalize(u_camPos - v_wpos)));
+    vec2 cp = v_wpos.xz * 0.75 + vec2(v_wpos.y * 0.9, -v_wpos.y * 0.6);
+    float clump = vnoise(cp) * 0.6 + vnoise(cp * 2.7 + 5.0) * 0.4;   // leaf masses ~1.3 m with smaller tufts
+    if (v_c.a > 0.02 && edge * 1.5 - clump > 0.62) discard;          // scalloped, gappy outline
+    if (v_c.a > 0.02) {
+      g_clump = clump;
+      // bend the normal with the clumps so each leaf mass has its own lit top and shaded underside
+      n = normalize(n + vec3(vnoise(cp + 1.7) - 0.5, clump - 0.4, vnoise(cp + 9.3) - 0.5) * 1.1);
+    }
+  }
 
   alb *= mix(0.88, 1.06, crown);
+  alb *= mix(0.55, 1.15, smoothstep(0.15, 0.85, g_clump));   // v1.1.17b: dark gaps between leaf masses
   float hgt = v_c.a;
   {  // spring blossom: same trees as up close
     float lSpr = clamp(u_spring * 1.5 - smoothstep(10.0, 160.0, v_wpos.y) * 0.5, 0.0, 1.0);
@@ -1965,6 +1979,7 @@ void main(){
   float snowP = smoothstep(0.35, 0.75, fract(sin(dot(floor(v_wpos.xz * 0.6), vec2(17.1, 93.7))) * 3758.5));
   alb = mix(alb, vec3(0.8, 0.83, 0.88), u_snow * smoothstep(0.55, 0.95, n.y) * mix(0.15, 0.45, snowP) * (1.0 - 0.5 * pine));
   alb *= (0.62 + 0.3 * n1);
+  if (v_c.a < 0.01) alb = vec3(0.11, 0.085, 0.06);   // v1.1.17: trunk
   vec3 lit = lambert(alb, n, envLight(v_wpos)) * mix(0.7, 1.0, cov);
   float back = pow(max(0.0, dot(normalize(v_wpos - u_camPos), u_sunDir.xyz)), 4.0);   // sun through the leaves (rim glow)
   lit += alb * vec3(1.0, 0.9, 0.55) * back * 0.45 * hgt;
@@ -2088,17 +2103,34 @@ void buildCanopy() {
             cap(r0, a0);
           }
         } else {
-          // two overlapping lumps: an irregular, cloud-like crown instead of one rock-like dome
-          for (int l = 0; l < 2; l++) {
-            float ang = t.rot * 3.1f + l * 2.6f, off = t.r * 0.32f;
-            float ox = std::cos(ang) * off, oz = std::sin(ang) * off, sc = l ? 0.72f : 0.86f, yo = l ? 0.1f : 0.0f;
-            uint32_t r0 = ring(t, t.h * (0.36f + yo), t.r * 0.7f * sc, -0.6f, t.rot + l, C(0.1f), ox, oz);
-            uint32_t r1 = ring(t, t.h * (0.6f + yo), t.r * 0.95f * sc, 0.15f, t.rot + l + 0.52f, C(0.55f), ox, oz);
-            uint32_t a = vert(t.x + ox, t.y + t.h * (0.88f + yo * 0.8f), t.z + oz, Vec3(0, 1, 0), C(1.0f));
+          // v1.1.17: three smaller lumps clustered on a visible trunk (was two big domes sitting on the ground: from a
+          // distance they read as cones / pyramids). Each lump: a pinched underside, a wide middle, a low rounded top.
+          for (int l = 0; l < 3; l++) {
+            // v1.1.17b: tall oval clumps reaching low down the trunk (the first version was a flat cap on a bare
+            // stalk: mushrooms). Main clump 0.28-1.0 of the height; two side clumps lower and offset.
+            float ang = t.rot * 3.1f + l * 2.1f, off = t.r * (l == 0 ? 0.1f : 0.38f);
+            float ox = std::cos(ang) * off, oz = std::sin(ang) * off, sc = l == 0 ? 0.88f : 0.66f, yo = l == 0 ? 0.0f : -0.12f + 0.05f * l;
+            float sy = l == 0 ? 1.0f : 0.75f;   // side clumps are shorter
+            uint32_t r0 = ring(t, t.h * (0.28f + yo), t.r * 0.5f * sc, -0.75f, t.rot + l, C(0.1f), ox, oz);
+            uint32_t r1 = ring(t, t.h * (0.28f + yo + 0.27f * sy), t.r * 1.0f * sc, 0.0f, t.rot + l + 0.52f, C(0.5f), ox, oz);
+            uint32_t r2 = ring(t, t.h * (0.28f + yo + 0.52f * sy), t.r * 0.78f * sc, 0.6f, t.rot + l + 1.05f, C(0.82f), ox, oz);
+            uint32_t a = vert(t.x + ox, t.y + t.h * (0.28f + yo + 0.72f * sy), t.z + oz, Vec3(0, 1, 0), C(1.0f));
             band(r0, r1);
-            cap(r1, a);
-            uint32_t b0 = vert(t.x + ox, t.y + t.h * (0.3f + yo), t.z + oz, Vec3(0, -1, 0), C(0.0f));
-            for (int k = 0; k < S; k++) md.idx.insert(md.idx.end(), {r0 + (k + 1) % S, b0, r0 + k});
+            band(r1, r2);
+            cap(r2, a);
+          }
+          {  // the trunk under the crown: a thin dark three-sided post
+            float tr = std::max(0.12f, t.r * 0.09f);
+            uint32_t tb = nv;
+            for (int k = 0; k < 3; k++) {
+              float a2 = t.rot + k * TAU / 3, ca = std::cos(a2), sa = std::sin(a2);
+              vert(t.x + ca * tr, t.y - 0.3f, t.z + sa * tr, Vec3(ca, 0, sa), C(0.0f) & 0x00ffffffu);
+              vert(t.x + ca * tr * 0.6f, t.y + t.h * 0.34f, t.z + sa * tr * 0.6f, Vec3(ca, 0, sa), C(0.0f) & 0x00ffffffu);
+            }
+            for (int k = 0; k < 3; k++) {
+              uint32_t a0 = tb + k * 2, b0 = tb + ((k + 1) % 3) * 2;
+              md.idx.insert(md.idx.end(), {a0, a0 + 1, b0, b0, a0 + 1, b0 + 1});
+            }
           }
         }
         ct.mn = Vec3(std::min(ct.mn.x, t.x - t.r), std::min(ct.mn.y, t.y), std::min(ct.mn.z, t.z - t.r));

@@ -1151,7 +1151,7 @@ static void sortOuterFirst(GeoB& g, Vec3 c) {
   for (auto& k : key) for (int j = 0; j < 6; j++) idx.push_back(g.idx[k.second * 6 + j]);
   g.idx = idx;
 }
-Built growTree(TreeSp sp, uint32_t seed, bool indiv, bool fillIn = true, float tallK = 1.0f) {
+Built growTree(TreeSp sp, uint32_t seed, bool indiv, bool fillIn = true, float tallK = 1.0f, bool fine = false) {
   SpecDef S = SPD[sp];
   // tall variant: a taller, slightly thicker stem and (for the cedar) more whorls; the crown keeps its proportions
   S.trunkH *= tallK;
@@ -1238,7 +1238,7 @@ Built growTree(TreeSp sp, uint32_t seed, bool indiv, bool fillIn = true, float t
       else { len = std::min(len, trunkLen * 0.72f); r0 = std::min(r0, trunkR * 0.6f); }
       bool last = lvl >= B.levels;
       int segs = lvl == 0 ? (sp == T_BIRCH ? 6 : 4) : lvl == 1 ? 4 : 3;
-      int sides = lvl == 0 ? 8 : lvl == 1 ? 6 : lvl == 2 ? 5 : 4;
+      int sides = lvl == 0 ? 12 : lvl == 1 ? 7 : lvl == 2 ? 5 : 4;
       if (sp == T_RHODO) sides = std::max(4, sides - 2);
       float r1 = r0 * (last ? 0.35f : 0.62f);
       Vec3 pp = a, d = dir.normalized();
@@ -1373,16 +1373,49 @@ Built growTree(TreeSp sp, uint32_t seed, bool indiv, bool fillIn = true, float t
     return {bark.data(), leaf.data()};
   }
   bool broad = sp != T_CEDAR;
+  // v1.1 near mesh, SpeedTree-style: a quarter as many leaf cards at twice the size, each bent into a 2x2 frond
+  // (cupped across, drooping along its length) so it never shows a flat edge. Same triangle count as the flat cards.
+  const bool frond = fine && (sp == T_OAK || sp == T_MAPLE || sp == T_BIRCH);   // rhododendron keeps its own spray
+  auto emitCard = [&](Vec3 base, Vec3 side, Vec3 up, float sz, float hw, Vec3 nn, float ao) {
+    if (!frond) {
+      uint32_t k = (uint32_t)leaf.v.size();
+      leaf.vert(base - side * hw, nn, 0, 1, ao);
+      leaf.vert(base + side * hw, nn, 1, 1, ao);
+      leaf.vert(base + side * hw + up * sz, nn, 1, 0, ao);
+      leaf.vert(base - side * hw + up * sz, nn, 0, 0, ao);
+      leaf.idx.insert(leaf.idx.end(), {k, k + 1, k + 2, k, k + 2, k + 3});
+      return;
+    }
+    Vec3 cn = side.cross(up);
+    if (cn.dot(nn) < 0) cn = cn * -1.0f;
+    float fold = R.r(0.18f, 0.3f), droop = R.r(0.15f, 0.3f);
+    auto P = [&](float u, float v) {
+      float e = std::fabs(u - 0.5f) * 2.0f;
+      return base + side * ((u - 0.5f) * 2.0f * hw) + up * (v * sz) + cn * (e * e * fold * sz) - Vec3(0, v * v * droop * sz, 0);
+    };
+    for (int qu = 0; qu < 2; qu++)
+      for (int qv = 0; qv < 2; qv++) {   // four separate quads, so per-card tools (trim, sort) still see quads
+        float u0 = qu * 0.5f, u1 = u0 + 0.5f, v0 = qv * 0.5f, v1 = v0 + 0.5f;
+        uint32_t k = (uint32_t)leaf.v.size();
+        leaf.vert(P(u0, v0), nn, u0, 1 - v0, ao);
+        leaf.vert(P(u1, v0), nn, u1, 1 - v0, ao);
+        leaf.vert(P(u1, v1), nn, u1, 1 - v1, ao);
+        leaf.vert(P(u0, v1), nn, u0, 1 - v1, ao);
+        leaf.idx.insert(leaf.idx.end(), {k, k + 1, k + 2, k, k + 2, k + 3});
+      }
+  };
+  const float frondN = frond ? 0.33f : 1.0f, frondS = frond ? 2.4f : 1.0f;
   for (auto& t : tips) {
     // broadleaf: more, smaller cluster cards, each turned to face outward from the crown so it is never seen edge-on
     float per = (broad ? S.cardsPer * 1.9f : S.cardsPer) * 1.1f * (sp == T_OAK || sp == T_MAPLE ? 1.2f : 1.0f);   // v0.9.93: fuller crowns on the slimmer forest-grown oak/maple   // v0.9.84: +10% leaf clusters (paid for by removing the nettle)
+    per *= frondN;
     int n = (int)per;
     if (R.f() < per - n) n++;
     for (int c = 0; c < n; c++) {
       Vec3 up = (t.second + Vec3(R.r(-0.5f, 0.5f), R.r(-0.2f, 0.6f), R.r(-0.5f, 0.5f))).normalized();
       if (sp == T_CEDAR) up = (Vec3(t.second.x, R.r(-0.35f, 0.15f), t.second.z) + Vec3(R.r(-0.4f, 0.4f), 0, R.r(-0.4f, 0.4f))).normalized();
-      float sz = S.cardSize * R.r(0.8f, 1.2f) * (broad ? 0.68f : 1.0f);
-      float spread = sp == T_CEDAR ? 0.3f : S.cardSize * 0.5f;  // stay on the twig
+      float sz = S.cardSize * R.r(0.8f, 1.2f) * (broad ? 0.68f : 1.0f) * frondS;
+      float spread = sp == T_CEDAR ? 0.3f : S.cardSize * 0.5f * (frond ? 1.3f : 1.0f);  // stay on the twig
       Vec3 off(R.r(-spread, spread), R.r(-spread * 0.7f, spread * 0.7f), R.r(-spread, spread));
       Vec3 side = anyPerp(up);
       side = rotAxis(side, up, R.r(0, TAU));
@@ -1401,13 +1434,7 @@ Built growTree(TreeSp sp, uint32_t seed, bool indiv, bool fillIn = true, float t
       float dist = nn.length() / crownR;
       nn = (nn.normalized() + Vec3(0, 0.6f, 0)).normalized();
       float ao = (sp == T_CEDAR ? 0.75f : 0.6f) + 0.45f * std::min(1.0f, dist);
-      uint32_t k = (uint32_t)leaf.v.size();
-      float hw = sz * 0.5f;
-      leaf.vert(base - side * hw, nn, 0, 1, ao);
-      leaf.vert(base + side * hw, nn, 1, 1, ao);
-      leaf.vert(base + side * hw + up * sz, nn, 1, 0, ao);
-      leaf.vert(base - side * hw + up * sz, nn, 0, 0, ao);
-      leaf.idx.insert(leaf.idx.end(), {k, k + 1, k + 2, k, k + 2, k + 3});
+      emitCard(base, side, up, sz, sz * 0.5f, nn, ao);
     }
   }
   if (broad) {
@@ -1416,7 +1443,7 @@ Built growTree(TreeSp sp, uint32_t seed, bool indiv, bool fillIn = true, float t
       Vec3 mn(1e9f, 1e9f, 1e9f), mx(-1e9f, -1e9f, -1e9f);
       for (auto& t : tips) { mn = Vec3(std::min(mn.x, t.first.x), std::min(mn.y, t.first.y), std::min(mn.z, t.first.z)); mx = Vec3(std::max(mx.x, t.first.x), std::max(mx.y, t.first.y), std::max(mx.z, t.first.z)); }
       Vec3 cc = (mn + mx) * 0.5f, ext = (mx - mn) * 0.5f;
-      int fill = (int)tips.size();
+      int fill = (int)(tips.size() * frondN);
       (void)cc; (void)ext;
       for (int c = 0; c < fill; c++) {
         // fill clusters hang on the branches: a short way in from a real tip toward the crown centre, never in
@@ -1427,22 +1454,16 @@ Built growTree(TreeSp sp, uint32_t seed, bool indiv, bool fillIn = true, float t
         radial = radial.length() > 0.01f ? radial.normalized() : Vec3(1, 0, 0);
         Vec3 up = (radial * 0.6f + Vec3(0, 0.8f, 0) + Vec3(R.r(-0.3f, 0.3f), 0, R.r(-0.3f, 0.3f))).normalized();
         Vec3 side = rotAxis(anyPerp(up), up, R.r(0, TAU));
-        float sz = S.cardSize * R.r(0.75f, 1.05f) * 0.75f;
+        float sz = S.cardSize * R.r(0.75f, 1.05f) * 0.75f * frondS;
         base = base - up * (sz * 0.4f);
         Vec3 nn = ((base - crownC).normalized() + Vec3(0, 0.6f, 0)).normalized();
         float ao = 0.5f + 0.35f * std::min(1.0f, (base - crownC).length() / crownR);
-        uint32_t k = (uint32_t)leaf.v.size();
-        float hw = sz * 0.5f;
-        leaf.vert(base - side * hw, nn, 0, 1, ao);
-        leaf.vert(base + side * hw, nn, 1, 1, ao);
-        leaf.vert(base + side * hw + up * sz, nn, 1, 0, ao);
-        leaf.vert(base - side * hw + up * sz, nn, 0, 0, ao);
-        leaf.idx.insert(leaf.idx.end(), {k, k + 1, k + 2, k, k + 2, k + 3});
+        emitCard(base, side, up, sz, sz * 0.5f, nn, ao);
       }
     }
     // underside canopy: near-horizontal cluster cards below each tip so the crown reads full from beneath
     for (auto& t : tips) {
-      for (int c = 0; c < 2; c++) {
+      for (int c = 0; c < (frond ? (R.f() < 0.5f ? 1 : 0) : 2); c++) {
         Vec3 radial = t.first - crownC;
         radial.y = 0;
         radial = radial.length() > 0.01f ? radial.normalized() : Vec3(1, 0, 0);
@@ -1450,17 +1471,11 @@ Built growTree(TreeSp sp, uint32_t seed, bool indiv, bool fillIn = true, float t
         Vec3 up = (radial + Vec3(0, R.r(-0.25f, 0.1f), 0)).normalized();   // lies almost flat, leaf tips outward
         Vec3 side = up.cross(Vec3(0, 1, 0)).normalized();
         side = rotAxis(side, up, R.r(-0.35f, 0.35f));
-        float sz = S.cardSize * R.r(0.7f, 1.0f) * 0.75f;
+        float sz = S.cardSize * R.r(0.7f, 1.0f) * 0.75f * frondS;
         Vec3 base = t.first + Vec3(R.r(-0.25f, 0.25f), -R.r(0.15f, 0.4f) * S.cardSize, R.r(-0.25f, 0.25f)) - up * (sz * 0.45f);
         Vec3 nn = ((base - crownC).normalized() + Vec3(0, 0.6f, 0)).normalized();
         float ao = 0.55f + 0.3f * std::min(1.0f, (base - crownC).length() / crownR);  // underside sits in shade
-        uint32_t k = (uint32_t)leaf.v.size();
-        float hw = sz * 0.5f;
-        leaf.vert(base - side * hw, nn, 0, 1, ao);
-        leaf.vert(base + side * hw, nn, 1, 1, ao);
-        leaf.vert(base + side * hw + up * sz, nn, 1, 0, ao);
-        leaf.vert(base - side * hw + up * sz, nn, 0, 0, ao);
-        leaf.idx.insert(leaf.idx.end(), {k, k + 1, k + 2, k, k + 2, k + 3});
+        emitCard(base, side, up, sz, sz * 0.5f, nn, ao);
       }
     }
   }
@@ -1884,6 +1899,47 @@ MeshData buildRock(uint32_t seed, Vec3 shape = Vec3(1.25f, 0.72f, 1.0f), int cut
 }
 
 
+// v1.1.15: a mesh sculpted and baked in Blender (tools/blender_rocks.py): HWM1, P3 N3 + AO byte, u32 indices.
+// The baked occlusion darkens the crevices and the ground contact; the colour is the old rock grey.
+MeshData loadHwm(const std::string& rel, Color c, float aoLo, float aoHi) {
+  std::vector<uint8_t> b;
+  if (!platform::readFile(platform::assetPath(rel), b) || b.size() < 12) return MeshData{};
+  if (std::memcmp(b.data(), "HWM2", 4) == 0) {   // with UVs and baked colour (bark props: tools/blender_wood.py)
+    uint32_t nv, ni;
+    std::memcpy(&nv, &b[4], 4); std::memcpy(&ni, &b[8], 4);
+    if (b.size() < 12 + (size_t)nv * 36 + (size_t)ni * 4) return MeshData{};
+    GeoB g;
+    const uint8_t* q = &b[12];
+    for (uint32_t i = 0; i < nv; i++, q += 36) {
+      float f[8]; std::memcpy(f, q, 32);
+      g.vert(Vec3(f[0], f[1], f[2]), Vec3(f[3], f[4], f[5]), f[6], f[7], 1);
+      g.v.back().c = packCol(Color{q[32] / 255.0f, q[33] / 255.0f, q[34] / 255.0f}, 1.0f);   // stored like the code-made props
+    }
+    const uint8_t* ix = &b[12 + (size_t)nv * 36];
+    for (uint32_t i = 0; i < ni; i++) { uint32_t k; std::memcpy(&k, ix + i * 4, 4); g.idx.push_back(k); }
+    return g.data();
+  }
+  if (std::memcmp(b.data(), "HWM1", 4) != 0) return MeshData{};
+  uint32_t nv, ni;
+  std::memcpy(&nv, &b[4], 4); std::memcpy(&ni, &b[8], 4);
+  if (b.size() < 12 + (size_t)nv * 28 + (size_t)ni * 4) return MeshData{};
+  GeoB g;
+  const uint8_t* q = &b[12];
+  for (uint32_t i = 0; i < nv; i++, q += 28) {
+    float f[6]; std::memcpy(f, q, 24);
+    float ao = q[24] / 255.0f;
+    g.vert(Vec3(f[0], f[1], f[2]), Vec3(f[3], f[4], f[5]), 0, 0, 1);
+    g.v.back().c = packCol(c, aoLo + (aoHi - aoLo) * ao);
+  }
+  const uint8_t* ix = &b[12 + (size_t)nv * 28];
+  for (uint32_t i = 0; i < ni; i++) { uint32_t k; std::memcpy(&k, ix + i * 4, 4); g.idx.push_back(k); }
+  return g.data();
+}
+static MeshData rockOr(const char* file, MeshData fallback) {
+  MeshData m = loadHwm(file, Color::hex("8a857c"), 0.42f, 1.08f);
+  return m.vertexCount > 0 ? m : fallback;
+}
+
 // Tree stump: flared root base, ragged broken or sawn top
 MeshData buildStump(uint32_t seed, float r, float h, bool broken) {
   GeoB g;
@@ -2002,6 +2058,7 @@ void buildFungus(MeshData& stump, MeshData& shelves) {
 }  // namespace
 
 namespace assets {
+MeshData loadHwm(const std::string& rel, Color c, float aoLo, float aoHi) { return ::loadHwm(rel, c, aoLo, aoHi); }
 
 std::vector<uint8_t> loadImageRGBA(const std::string& rel, int& w, int& h) {
   std::vector<uint8_t> enc, out;
@@ -2169,7 +2226,7 @@ void buildProcTrees() {
     procTreeVariant(vi, vsp, tallK);
     if (vsp != s) continue;
     uint32_t seed = 7771 + s * 131 + (tallK > 1 ? 977 : 0) + (vi >= 8 ? 4441 : 0);   // v2 files: same species, a differently grown tree
-    Built B = growTree(sp, seed, false, true, tallK);
+    Built B = growTree(sp, seed, false, true, tallK, true);
     // trim leaf cards to the visible leaf area (8-sided hulls) using a 256px alpha map
     std::vector<uint8_t> alpha(256 * 256);
     for (int y = 0; y < 256; y++)
@@ -2292,10 +2349,10 @@ void buildProcTrees() {
     AssetMaterial m;
     m.name = "rock";
     m.kind = SeasonKind::Rock;
-    addAsset("Rock Medium.glb", {{buildRock(11), m}}, false, nullptr);
-    addAsset("Rock Slab.glb", {{buildRock(23, Vec3(1.6f, 0.42f, 1.15f), 3, 0.3f), m}}, false, nullptr);     // flat, tilted ledge
-    addAsset("Rock Jagged.glb", {{buildRock(37, Vec3(0.9f, 1.25f, 0.85f), 6, 0.45f), m}}, false, nullptr);  // tall, sharply fractured
-    addAsset("Rock Boulder.glb", {{buildRock(53, Vec3(1.15f, 0.9f, 1.25f), 2, 0.25f), m}}, false, nullptr);  // rounded, weathered
+    addAsset("Rock Medium.glb", {{rockOr("models/rock_medium.hwm", buildRock(11)), m}}, false, nullptr);
+    addAsset("Rock Slab.glb", {{rockOr("models/rock_slab.hwm", buildRock(23, Vec3(1.6f, 0.42f, 1.15f), 3, 0.3f)), m}}, false, nullptr);     // flat, tilted ledge
+    addAsset("Rock Jagged.glb", {{rockOr("models/rock_jagged.hwm", buildRock(37, Vec3(0.9f, 1.25f, 0.85f), 6, 0.45f)), m}}, false, nullptr);  // tall, sharply fractured
+    addAsset("Rock Boulder.glb", {{rockOr("models/rock_boulder.hwm", buildRock(53, Vec3(1.15f, 0.9f, 1.25f), 2, 0.25f)), m}}, false, nullptr);  // rounded, weathered
     AssetMaterial b;
     b.name = "bark_stump"; b.kind = SeasonKind::Bark;
     {
@@ -2307,9 +2364,10 @@ void buildProcTrees() {
         b.base = Color{1.7f, 1.7f, 1.7f};  // the vertex colours are dark bark brown: lift so the photo reads
       }
     }
-    addAsset("Stump.glb", {{buildStump(61, 0.55f, 0.75f, false), b}}, false, nullptr);
-    addAsset("Stump Broken.glb", {{buildStump(67, 0.62f, 1.3f, true), b}}, false, nullptr);
-    addAsset("Log Fallen.glb", {{buildLog(71, 5.5f, 0.42f), b}}, false, nullptr);
+    auto woodOr = [](const char* f, MeshData fb) { MeshData m = loadHwm(f, Color{1, 1, 1}, 1, 1); return m.vertexCount > 0 ? m : fb; };
+    addAsset("Stump.glb", {{woodOr("models/stump.hwm", buildStump(61, 0.55f, 0.75f, false)), b}}, false, nullptr);
+    addAsset("Stump Broken.glb", {{woodOr("models/stump_broken.hwm", buildStump(67, 0.62f, 1.3f, true)), b}}, false, nullptr);
+    addAsset("Log Fallen.glb", {{woodOr("models/log_fallen.hwm", buildLog(71, 5.5f, 0.42f)), b}}, false, nullptr);
   }
   {
     MeshData st, sh;
@@ -2370,34 +2428,46 @@ void buildProcTrees() {
 }
 
 void dumpAll(const char* dir) {
-  // HW_DUMPASSETS: every built asset part as raw geometry (+ its texture as RGBA) for offline previews
+  // HW_DUMPASSETS: every built asset part as raw geometry (+ its texture as RGBA) for offline previews / the web export.
+  // Mid-distance LOD meshes are written as <name>__L<part>.bin
+  auto dumpMesh = [](const Mesh& m, const AssetPart& part, const std::string& base) {
+    GLsizei stride = vertexStride(m.fmt);
+    std::vector<uint8_t> vb((size_t)m.vertexCount * stride);
+    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glGetBufferSubData(GL_ARRAY_BUFFER, 0, vb.size(), vb.data());
+    glBindVertexArray(m.vao);
+    std::vector<uint32_t> ix(m.count);
+    int isz = m.indexType == GL_UNSIGNED_INT ? 4 : 2;
+    std::vector<uint8_t> ib((size_t)m.count * isz);
+    glGetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, ib.size(), ib.data());
+    glBindVertexArray(0);
+    for (GLsizei k = 0; k < m.count; k++) ix[k] = isz == 4 ? ((uint32_t*)ib.data())[k] : ((uint16_t*)ib.data())[k];
+    FILE* f = std::fopen((base + ".bin").c_str(), "wb");
+    if (f) {
+      int hdr[4] = {(int)m.fmt, stride, m.vertexCount, (int)m.count};
+      std::fwrite(hdr, 4, 4, f);
+      float bc[3] = {part.mat.base.r, part.mat.base.g, part.mat.base.b};
+      std::fwrite(bc, 4, 3, f);
+      std::fwrite(vb.data(), 1, vb.size(), f);
+      std::fwrite(ix.data(), 4, ix.size(), f);
+      std::fclose(f);
+    }
+    if (FILE* mf = std::fopen((base + ".meta").c_str(), "w")) {   // material name / season kind / cut-out, for the web export
+      std::fprintf(mf, "%s\n%d\n%d\n", part.mat.name.c_str(), (int)part.mat.kind, part.mat.cutout ? 1 : 0);
+      const float* L = part.local.m;
+      for (int k = 0; k < 16; k++) std::fprintf(mf, "%g ", L[k]);
+      std::fprintf(mf, "\n%d\n", part.identity ? 1 : 0);
+      std::fclose(mf);
+    }
+  };
   for (auto& kv : g_assets) {
     int pi = 0;
     for (auto& part : kv.second->parts) {
       const Mesh& m = part.mesh;
       if (!m.valid() || !m.count) { pi++; continue; }
-      GLsizei stride = vertexStride(m.fmt);
-      std::vector<uint8_t> vb((size_t)m.vertexCount * stride);
-      glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
-      glGetBufferSubData(GL_ARRAY_BUFFER, 0, vb.size(), vb.data());
-      glBindVertexArray(m.vao);
-      std::vector<uint32_t> ix(m.count);
-      int isz = m.indexType == GL_UNSIGNED_INT ? 4 : 2;
-      std::vector<uint8_t> ib((size_t)m.count * isz);
-      glGetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, ib.size(), ib.data());
-      glBindVertexArray(0);
-      for (GLsizei k = 0; k < m.count; k++) ix[k] = isz == 4 ? ((uint32_t*)ib.data())[k] : ((uint16_t*)ib.data())[k];
       std::string base = std::string(dir) + "/" + kv.first + "__" + std::to_string(pi);
-      FILE* f = std::fopen((base + ".bin").c_str(), "wb");
-      if (f) {
-        int hdr[4] = {(int)m.fmt, stride, m.vertexCount, (int)m.count};
-        std::fwrite(hdr, 4, 4, f);
-        float bc[3] = {part.mat.base.r, part.mat.base.g, part.mat.base.b};
-        std::fwrite(bc, 4, 3, f);
-        std::fwrite(vb.data(), 1, vb.size(), f);
-        std::fwrite(ix.data(), 4, ix.size(), f);
-        std::fclose(f);
-      }
+      dumpMesh(m, part, base);
+      if (part.lod.valid() && part.lod.count && part.lod.vbo != m.vbo) dumpMesh(part.lod, part, std::string(dir) + "/" + kv.first + "__L" + std::to_string(pi));
       if (part.mat.tex && part.mat.tex->id) {
         const Texture* t = part.mat.tex;
         std::vector<uint8_t> px((size_t)t->w * t->h * 4);

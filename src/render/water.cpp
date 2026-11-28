@@ -1,3 +1,4 @@
+#include "../world/forest.h"
 #include "water.h"
 #include "render.h"
 #include "../world/terrain.h"
@@ -63,6 +64,8 @@ uniform vec4 u_rip[16];  // ripple sources: x, z, start time, strength
 uniform int u_ripN;
 uniform sampler2D u_refl;
 uniform float u_reflOn;
+uniform sampler2D u_rockM;   // v1.1.16: stones on the map (R8, 0.5 m cells): white water breaks round the ones in the stream
+uniform float u_rockOn;
 out vec4 fragColor;
 float lightK0(){ return 1.0; }
 float ripples(vec2 p, float t){
@@ -179,6 +182,23 @@ void main(){
   if (u_lake < 0.5 && u_ice < 0.3) {   // v1.1.11: foam broken off the rapids drifts downstream in thin, wandering streaks
     float streak = smoothstep(0.72, 0.9, vnoise(vec2(fp.x * 0.5 + n1 * 0.6, fp.y * 9.0 + n3 * 1.5))) * smoothstep(0.7, 0.95, vnoise(vec2(fp.x * 0.12, fp.y * 1.3)));
     foam = max(foam, streak * 0.45 * (1.0 - smoothstep(25.0, 60.0, v_depth)));
+  }
+  if (u_lake < 0.5 && u_ice < 0.3 && u_rockOn > 0.5 && v_depth < 120.0) {
+    // v1.1.16: a stone in the current: a cushion of foam on its upstream face, a churned wake trailing behind it that
+    // breaks up and fades within a couple of metres
+    vec2 fdir = normalize(v_tan + vec2(1e-4));
+    float wake = 0.0;
+    for (int k = 0; k < 4; k++) {
+      float d = 0.35 + float(k) * 0.55;
+      vec2 q = v_wpos.xz - fdir * d;
+      float rm = texture(u_rockM, (q + 852.5) / 1705.0).r;
+      wake = max(wake, smoothstep(0.35, 0.8, rm) * (1.0 - float(k) * 0.2));
+    }
+    float here = texture(u_rockM, (v_wpos.xz + 852.5) / 1705.0).r;
+    float cushion = smoothstep(0.25, 0.55, texture(u_rockM, (v_wpos.xz + fdir * 0.4 + 852.5) / 1705.0).r) * (1.0 - smoothstep(0.6, 0.9, here));
+    float churn = smoothstep(0.35, 0.75, vnoise(vec2(fp.x * 2.2 - t * 2.0, fp.y * 7.0) + n1));
+    float rf = max(wake * churn, cushion * 0.9) * (0.5 + 0.5 * clamp(depth * 3.0, 0.0, 1.0));
+    foam = max(foam, rf * (1.0 - smoothstep(60.0, 120.0, v_depth)));
   }
   col = mix(col, vec3(0.94, 0.97, 0.98), foam * 0.85);
   col += vec3(0.5, 0.55, 0.6) * rainDots * 0.18 * (0.3 + 0.7 * u_daylight);   // each ring catches a little light
@@ -589,6 +609,11 @@ void draw() {
   s.set1f("u_reflOn", g_reflTex ? (std::getenv("HW_SSRDBG") ? 2.0f : 1.0f) : 0.0f);
   glUniform4fv(s.loc("u_rip"), 16, &g_rip[0][0]);
   glUniform1i(s.loc("u_ripN"), 16);
+  {   // v1.1.16: the stone mask for white water round rocks in the stream (unit 30 is rebound by later passes)
+    unsigned rm = forest::rockMaskTexture();
+    glActiveTexture(GL_TEXTURE30); glBindTexture(GL_TEXTURE_2D, rm); glActiveTexture(GL_TEXTURE0);
+    s.set1i("u_rockM", 30); s.set1f("u_rockOn", rm ? 1.0f : 0.0f);
+  }
   s.set1f("u_lake", 0);
   g_river.draw();
   s.set1f("u_lake", 1);

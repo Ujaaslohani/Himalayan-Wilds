@@ -5,6 +5,8 @@
 #include "wildlife.h"
 #include "extras.h"
 #include "../world/terrain.h"
+#include "../assets/assets.h"
+#include <cstring>
 #include "../render/render.h"
 #include "../render/water.h"
 #include "../models/shape.h"
@@ -593,13 +595,140 @@ GLuint g_smokeVao = 0, g_smokeVbo = 0;
 struct Chimney { Vec3 p; };
 std::vector<Chimney> g_chim;
 std::vector<Mat4> g_racks;   // v1.1.3: drying racks beside the homes
-Mesh g_rackMesh;
+Mesh g_rackMesh, g_hideMesh;   // v1.1.15: a deer hide stretched on a pole frame beside some racks (Blender)
 struct Icicles { Mat4 xf; Mesh mesh; };
 std::vector<Icicles> g_ice;   // v1.1.5: icicles along each home's eaves (shown in winter)
 size_t g_chimSig = 0;
 // v1.1.8: roof ridge points for perching birds (the chimney tops of the homes)
 void roofPerches(std::vector<Vec3>& out) { out.clear(); for (auto& c : g_chim) out.push_back(c.p); }
+// v1.1.16: prayer flags strung from every home's roof to a pole, and a washing line beside the drying racks; both
+// flutter in the wind (vertex alpha = how free that point is to move: 0 at the rope, 1 at a flag's or cloth's hem)
+const char* FLAG_VS = R"(
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec4 a_col;
+layout(location = 2) in vec4 a_nrm;
+out vec3 v_wpos; out vec3 v_col; out vec3 v_nrm; out float v_depth;
+void main(){
+  float w = a_col.a;
+  vec3 p = a_pos;
+  vec2 wd = normalize(u_windDir + vec2(1e-4));
+  float ph = u_clock * (4.0 + 3.0 * u_windS) + p.x * 2.1 + p.z * 1.7 + p.y * 3.0;
+  float amp = (0.05 + 0.16 * min(u_windS, 2.0)) * w;
+  p.xz += wd * amp * (0.8 + 0.4 * sin(ph * 0.37));
+  p += vec3(-wd.y, 0.0, wd.x) * sin(ph) * amp * 0.5;
+  p.y += amp * 0.4 * min(u_windS, 1.5) + sin(ph * 1.3) * amp * 0.15;
+  v_wpos = p; v_col = srgbToLinear(a_col.rgb); v_nrm = a_nrm.xyz;
+  vec4 vp = u_view * vec4(p, 1.0);
+  v_depth = -vp.z;
+  gl_Position = u_proj * vp;
+}
+)";
+const char* FLAG_FS = R"(
+in vec3 v_wpos; in vec3 v_col; in vec3 v_nrm; in float v_depth;
+out vec4 fragColor;
+void main(){
+  vec3 n = normalize(v_nrm);
+  if (!gl_FrontFacing) n = -n;
+  float sh = shadowAt(v_wpos, n);
+  vec3 lit = lambert(v_col, n, sh);
+  lit += v_col * u_sunCol.rgb * pow(max(dot(-normalize(u_camPos - v_wpos), u_sunDir.xyz), 0.0), 4.0) * 0.35 * sh;   // thin cloth: the sun shines through
+  vec3 c = outColor(lit);
+  c = mix(c, fogTint(v_wpos), fogObject(v_wpos, v_depth));
+  fragColor = vec4(c, 1.0);
+}
+)";
+Mesh g_flagMesh;
+size_t g_flagSig = 0;
+static void buildFlags() {
+  std::vector<VtxP3C4N4> V; std::vector<uint32_t> I;
+  auto pk = [](const char* h, float w) {
+    unsigned v = (unsigned)std::strtoul(h + 1, nullptr, 16);
+    return ((v >> 16) & 255) | (((v >> 8) & 255) << 8) | ((v & 255) << 16) | ((uint32_t)(w * 255) << 24);
+  };
+  auto quad = [&](Vec3 a, Vec3 b, Vec3 c, Vec3 d, uint32_t ca, uint32_t cb) {   // a,b top (rope) / c,d bottom (free)
+    Vec3 n = (b - a).cross(c - a).normalized();
+    uint32_t base = (uint32_t)V.size();
+    for (int k = 0; k < 4; k++) {
+      Vec3 p = k == 0 ? a : k == 1 ? b : k == 2 ? c : d;
+      VtxP3C4N4 v{}; v.p[0] = p.x; v.p[1] = p.y; v.p[2] = p.z; v.c = k < 2 ? ca : cb;
+      v.n[0] = (int8_t)(n.x * 127); v.n[1] = (int8_t)(n.y * 127); v.n[2] = (int8_t)(n.z * 127);
+      V.push_back(v);
+    }
+    I.insert(I.end(), {base, base + 2, base + 1, base + 1, base + 2, base + 3});
+  };
+  auto rope = [&](Vec3 A, Vec3 B, float sag, std::vector<Vec3>& pts, int n) {
+    pts.clear();
+    for (int i = 0; i <= n; i++) { float t = (float)i / n; Vec3 p = Vec3::lerp(A, B, t); p.y -= sag * 4 * t * (1 - t); pts.push_back(p); }
+    for (int i = 0; i < n; i++) {   // the cord itself: a thin strip
+      Vec3 a = pts[i], b = pts[i + 1];
+      quad(a, b, a - Vec3(0, 0.015f, 0), b - Vec3(0, 0.015f, 0), pk("#3a2f24", 0.05f), pk("#3a2f24", 0.05f));
+    }
+  };
+  static const char* FC[5] = {"#2d5fbf", "#e8e6df", "#c0302a", "#2f8a45", "#e3b62c"};   // sky, air, fire, water, earth
+  std::vector<Vec3> pts;
+  int hi = 0;
+  for (auto& ch : g_chim) {
+    uint32_t h = (uint32_t)(int)(ch.p.x * 13.1f) * 2654435761u ^ (uint32_t)(int)(ch.p.z * 7.7f);
+    float ang = (h % 628) / 100.0f;
+    Vec3 A = ch.p - Vec3(0, 0.25f, 0);
+    float len = 7 + (h >> 10) % 4;
+    Vec3 B(A.x + std::cos(ang) * len, 0, A.z + std::sin(ang) * len);
+    float gyB = world::getTerrainHeight(B.x, B.z);
+    B.y = gyB + 4.2f;
+    // the pole at the far end
+    Vec3 dir = (B - A).normalized(); Vec3 side(-dir.z, 0, dir.x);
+    quad(B + side * 0.05f, B - side * 0.05f, Vec3(B.x, gyB, B.z) + side * 0.06f, Vec3(B.x, gyB, B.z) - side * 0.06f, pk("#4a3826", 0), pk("#4a3826", 0));
+    quad(B + Vec3(0, 0, 0) + dir * 0.05f, B - dir * 0.05f, Vec3(B.x, gyB, B.z) + dir * 0.06f, Vec3(B.x, gyB, B.z) - dir * 0.06f, pk("#4a3826", 0), pk("#4a3826", 0));
+    int n = (int)(len / 0.34f);
+    rope(A, B, 0.6f, pts, n);
+    for (int i = 1; i < n; i++) {   // a flag hangs from each rope segment
+      Vec3 a = pts[i] - dir * 0.11f, b = pts[i] + dir * 0.11f;
+      const char* c = FC[(i + hi) % 5];
+      quad(a, b, a - Vec3(0, 0.27f, 0), b - Vec3(0, 0.27f, 0), pk(c, 0.05f), pk(c, 1.0f));
+    }
+    hi++;
+  }
+  static const char* CL[6] = {"#8c2f2f", "#d8cfbc", "#3d4f6b", "#7a6a3a", "#b05a2a", "#5b6e4a"};
+  for (size_t r = 0; r < g_racks.size(); r++) {   // a washing line beside two of every three racks
+    const Mat4& m = g_racks[r];
+    if (r % 3 == 2) continue;
+    Vec3 P0 = m.transformPoint({-2.0f, 0, 0.6f}), P1 = m.transformPoint({-4.6f, 0, 0.9f});
+    float g0 = world::getTerrainHeight(P0.x, P0.z), g1 = world::getTerrainHeight(P1.x, P1.z);
+    Vec3 A(P0.x, g0 + 1.75f, P0.z), B(P1.x, g1 + 1.75f, P1.z);
+    Vec3 dir = (B - A).normalized(); Vec3 side(-dir.z, 0, dir.x);
+    for (auto& q : {std::make_pair(A, g0), std::make_pair(B, g1)}) {
+      Vec3 t = q.first, b(q.first.x, q.second, q.first.z);
+      quad(t + side * 0.035f, t - side * 0.035f, b + side * 0.045f, b - side * 0.045f, pk("#5a4128", 0), pk("#5a4128", 0));
+    }
+    rope(A, B, 0.12f, pts, 8);
+    int k = 0;
+    for (float t = 0.12f; t < 0.85f; t += 0.24f, k++) {   // shirts, a shawl, a cloth: different widths and drops
+      Vec3 a = Vec3::lerp(A, B, t), b = Vec3::lerp(A, B, t + 0.17f);
+      a.y -= 0.12f * 4 * t * (1 - t); b.y -= 0.12f * 4 * (t + 0.17f) * (1 - t - 0.17f);
+      float drop = 0.45f + 0.25f * ((r + k) % 3);
+      const char* c = CL[(r * 3 + k) % 6];
+      quad(a, b, a - Vec3(0, drop, 0), b - Vec3(0, drop, 0), pk(c, 0.03f), pk(c, 0.8f));
+    }
+  }
+  g_flagMesh.destroy();
+  if (V.empty()) return;
+  MeshData md; md.fmt = VFmt::P3C4N4; md.vertexCount = (int)V.size();
+  md.verts.resize(V.size() * sizeof(VtxP3C4N4)); std::memcpy(md.verts.data(), V.data(), md.verts.size());
+  md.idx = I; md.bmin = Vec3(-1e5f, -1e5f, -1e5f); md.bmax = Vec3(1e5f, 1e5f, 1e5f);
+  g_flagMesh = uploadMesh(md);
+}
+static void drawFlags() {
+  if (g_flagSig != g_chimSig) { g_flagSig = g_chimSig; buildFlags(); }
+  if (!g_flagMesh.valid()) return;
+  Shader& f = render::program("flags", FLAG_VS, FLAG_FS);
+  render::setModel(f, Mat4::translate({0, 0, 0}));
+  GLboolean cull = glIsEnabled(GL_CULL_FACE);
+  glDisable(GL_CULL_FACE);
+  g_flagMesh.draw();
+  if (cull) glEnable(GL_CULL_FACE);
+}
 void drawRacks() {
+  drawFlags();
   if (season.snow > 0.35f && !g_ice.empty()) {   // icicles in winter
     Shader& sh = render::object(VFmt::P3C4N4, IM_NONE, SeasonKind::None, 0);
     render::setEmissive(sh, Color(0.05f, 0.06f, 0.08f), 0.4f);   // a little glassy brightness
@@ -635,11 +764,27 @@ void drawRacks() {
   Shader& sh = render::object(VFmt::P3C4N4, IM_NONE, SeasonKind::None, 0);
   render::setEmissive(sh, Color(0, 0, 0), 0);
   const Vec3& p = E.player.pos;
+  static bool hideTried = false;
+  if (!hideTried) { hideTried = true; MeshData hd = assets::loadHwm("models/hide_frame.hwm", Color{1, 1, 1}, 1, 1);
+    if (hd.vertexCount > 0) {   // to the plain vertex-colour format the rack is drawn with
+      MeshData o; o.fmt = VFmt::P3C4N4; o.vertexCount = hd.vertexCount; o.idx = hd.idx; o.bmin = hd.bmin; o.bmax = hd.bmax;
+      o.verts.resize((size_t)hd.vertexCount * sizeof(VtxP3C4N4));
+      const VtxGlb* g = (const VtxGlb*)hd.verts.data(); VtxP3C4N4* q = (VtxP3C4N4*)o.verts.data();
+      for (int i = 0; i < hd.vertexCount; i++) { std::memcpy(q[i].p, g[i].p, 12); q[i].c = g[i].c; std::memcpy(q[i].n, g[i].n, 4); }
+      g_hideMesh = uploadMesh(o);
+    } }
   for (auto& m : g_racks) {
     float dx = m.m[12] - p.x, dz = m.m[14] - p.z;
     if (dx * dx + dz * dz > 120.0f * 120.0f || !render::sphereVisible({m.m[12], m.m[13] + 1, m.m[14]}, 1.5f)) continue;
     render::setModel(sh, m);
     g_rackMesh.draw();
+    unsigned h = (unsigned)(int)(m.m[12] * 7.3f) * 2654435761u ^ (unsigned)(int)(m.m[14] * 3.1f);
+    if (g_hideMesh.valid() && (h >> 7) % 3 != 0 && dx * dx + dz * dz < 80.0f * 80.0f) {   // two racks in three have a hide drying beside them
+      Mat4 hm = m * Mat4::compose({2.3f, 0, 0.3f}, Quat::axisAngle({0, 1, 0}, -0.35f), {0.9f, 0.9f, 0.9f});
+      hm.m[13] = world::getTerrainHeight(hm.m[12], hm.m[14]);
+      render::setModel(sh, hm);
+      g_hideMesh.draw();
+    }
   }
 }
 void drawSmoke() {
