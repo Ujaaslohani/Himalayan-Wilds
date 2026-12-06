@@ -48,6 +48,8 @@ void setMusicPlaying(bool playing);
 void setMusicMuted(bool muted);
 void setMusicVolume(float v);
 void setSfxVolume(float v);
+float festivalBeat();   // v1.3.2: beat position of the festival music (2 per second), -1 when it is not playing
+void setPaused(bool p);   // v1.2: pause menu: all game sounds hold, menu clicks still play
 }
 
 namespace ambience {

@@ -313,6 +313,32 @@ void pumpLoading() {
 bool g_prof = false;
 std::map<std::string, double> g_profMs;
 std::map<std::string, long long> g_profTri, g_profDraw;
+// v1.3.6: fragment-shader invocations per pass (GL_ARB_pipeline_statistics_query): every leaf pixel shaded and then
+// thrown away still counts, which is exactly the overdraw cost of alpha-tested foliage
+std::map<std::string, long long> g_profFrag;
+std::map<std::string, long long> g_profVert;
+GLuint g_fragQ = 0, g_vertQ = 0;
+int g_fragQOk = -1;
+void fragBegin() {
+  if (g_fragQOk < 0) {
+    g_fragQOk = 0;
+    GLint ne = 0; glGetIntegerv(GL_NUM_EXTENSIONS, &ne);
+    for (int i = 0; i < ne; i++) { const char* e = (const char*)glGetStringi(GL_EXTENSIONS, i); if (e && !std::strcmp(e, "GL_ARB_pipeline_statistics_query")) g_fragQOk = 1; }
+    if (g_fragQOk) { glGenQueries(1, &g_fragQ); glGenQueries(1, &g_vertQ); }
+    std::printf("fragment counting: %s\n", g_fragQOk ? "on" : "unavailable");
+  }
+  if (g_fragQOk) { glBeginQuery(0x82F4 /* GL_FRAGMENT_SHADER_INVOCATIONS_ARB */, g_fragQ); glBeginQuery(0x82F0 /* GL_VERTEX_SHADER_INVOCATIONS_ARB */, g_vertQ); }
+}
+long long g_lastVert = 0;
+long long fragEnd() {
+  if (g_fragQOk != 1) return 0;
+  glEndQuery(0x82F4); glEndQuery(0x82F0);
+  GLuint64 v = 0, vv = 0; glGetQueryObjectui64v(g_fragQ, GL_QUERY_RESULT, &v); glGetQueryObjectui64v(g_vertQ, GL_QUERY_RESULT, &vv); g_lastVert = (long long)vv;
+  return (long long)v;
+}
+// forest sub-passes while profiling (no nesting inside forest: one query at a time)
+struct FpE { const char* n; double t; long long tri, dr; };
+std::vector<FpE> g_fpStack;
 struct PassProf {
   static const int RING = 4, MAXP = 512;
   GLuint q[RING][MAXP * 2] = {};
@@ -413,7 +439,8 @@ float baseScale() {
   return g_settings.renderScale;
 }
 namespace {   // v0.9.99: how much slower the GPU runs than its best (driver clocked down when lightly loaded)
-#define PROF(x) do { if (g_pp.on && !g_prof) { int i_ = g_pp.open(#x); x; g_pp.close(i_); } else if (g_prof) { glFinish(); double t0_ = platform::time(); long long tr_ = gfx::triangles, dr_ = gfx::drawCalls; x; glFinish(); g_profDraw[#x] += gfx::drawCalls - dr_; g_profMs[#x] += (platform::time() - t0_) * 1000; g_profTri[#x] += gfx::triangles - tr_; } else { x; } } while (0)
+static const char* g_skipDraw = std::getenv("HW_SKIP");   // debug A/B: comma list of draw calls to leave out, e.g. HW_SKIP="water::draw()"
+#define PROF(x) do { if (g_skipDraw && std::strstr(g_skipDraw, #x)) break; if (g_pp.on && !g_prof) { int i_ = g_pp.open(#x); x; g_pp.close(i_); } else if (g_prof) { glFinish(); double t0_ = platform::time(); long long tr_ = gfx::triangles, dr_ = gfx::drawCalls; bool fq_ = std::strstr(#x, "forest::drawOpaque") == nullptr; if (fq_) fragBegin(); x; if (fq_) { g_profFrag[#x] += fragEnd(); g_profVert[#x] += g_lastVert; } glFinish(); g_profDraw[#x] += gfx::drawCalls - dr_; g_profMs[#x] += (platform::time() - t0_) * 1000; g_profTri[#x] += gfx::triangles - tr_; } else { x; } } while (0)
 void drawShadows() {
   bool staticRebuilt = false;
   if (sky::shadowStaticDirty()) {
@@ -852,6 +879,7 @@ int main(int argc, char** argv) {
   forest::precomputeItems();
   forest::init();
   if (std::getenv("HW_STRUCTTRIS")) { for (int k = 0; k < SK_COUNT; k++) { const BuiltModel& m = structureModel((StructureKind)k, Look{}); std::fprintf(stderr, "STRUCT %d %d tris\n", k, m.data ? (int)m.data->idx.size() / 3 : -1); if (const char* dd = std::getenv("HW_STRUCTDUMP")) { char fn[512]; std::snprintf(fn, sizeof fn, "%s/s%d.bin", dd, k); if (FILE* f = std::fopen(fn, "wb")) { uint32_t nv = (uint32_t)m.data->vertexCount, ni = (uint32_t)m.data->idx.size(); std::fwrite(&nv, 4, 1, f); std::fwrite(&ni, 4, 1, f); std::fwrite(m.data->verts.data(), 16, nv, f); std::fwrite(m.data->idx.data(), 4, ni, f); std::fclose(f); } } } std::exit(0); }
+  if (const char* we = std::getenv("HW_EXPORTWEB")) { forest::exportWeb(we); std::exit(0); }
   if (const char* dd = std::getenv("HW_DUMPASSETS")) { assets::dumpAll(dd); std::fprintf(stderr, "DUMPED\n"); std::exit(0); }
   loadingFrame("Growing the grass...", 0.65f);
   grass::init();
@@ -1187,6 +1215,180 @@ int main(int argc, char** argv) {
           int ss = si;
           g.push_back({0, std::string("g_") + sn[si] + "_" + tn[ti], [=] { restoreSeason(ss, 3, tt); E.time = tt; look(-6, 30, 0.35f, -0.03f)(); }});
         }
+      // vista set (visual reference: a high meadow above a lake, mountains behind, sun at the camera's back)
+      for (int vi = 0; vi < 3; vi++) {
+        g.push_back({0, std::string("vista") + char('1' + vi), [=] {
+          float tt = vi == 2 ? 6.8f : 10.5f;   // vista3: summer dawn from the vista1 spot (cloud sea, lush grass)
+          restoreSeason(vi == 2 ? 1 : 2, 2, tt); E.time = tt; E.cutscene.dur = 0;
+          if (world::LAKES.empty()) return;
+          const Lake& L = world::LAKES[vi == 2 ? 0 : std::min<size_t>(vi, world::LAKES.size() - 1)];
+          float bx = L.x + L.r + 60, bz = L.z, bh = -1e9f;
+          for (int k = 0; k < 48; k++) {
+            float a = k * 6.2831853f / 48;
+            for (float r = L.r + 60; r < L.r + 260; r += 25) {
+              float x = L.x + std::cos(a) * r, z = L.z + std::sin(a) * r;
+              if (std::fabs(x) > 800 || std::fabs(z) > 800) continue;
+              float h = world::getTerrainHeight(x, z) - r * 0.08f;
+              if (h > bh) { bh = h; bx = x; bz = z; }
+            }
+          }
+          look(bx, bz, std::atan2(-(L.x - bx), -(L.z - bz)), -0.1f)();
+        }});
+      }
+      g.push_back({0, "stars2", [=] {   // clear summer night looking up along the Milky Way
+        restoreSeason(1, 5, 23.5f); E.time = 23.5f; E.cutscene.dur = 0;
+        const Lake& L = world::LAKES[0];
+        look(L.x + L.r + 6, L.z, std::atan2(0.76f, -0.42f), 0.6f)();   // open lake shore: nothing overhead
+      }});
+      g.push_back({0, "stars3", [=] {
+        restoreSeason(1, 5, 23.5f); E.time = 23.5f; E.cutscene.dur = 0;
+        const Lake& L = world::LAKES[0];
+        look(L.x + L.r + 6, L.z, std::atan2(-(L.x - (L.x + L.r + 6)), 0.0f), 0.25f)();   // across the lake to the peaks
+      }});
+      // v1.3 material close-ups: steep ground (granite low, streaked rock high), a lake shore, a deep-winter snowfield
+      for (int ci = 0; ci < 2; ci++) {
+        g.push_back({0, ci ? "cliff2" : "cliff", [=] {
+          restoreSeason(1, 2, 8.2f); forest::seasonJumped(); E.time = 8.2f; E.cutscene.dur = 0;
+          float lo = ci ? 105.0f : 45.0f, hi = ci ? 200.0f : 90.0f, bx = 0, bz = 0, bs = 0, gx = 0, gz = 1;
+          for (float x = -640; x <= 640; x += 8) for (float z = -640; z <= 640; z += 8) {
+            float h = world::getTerrainHeight(x, z);
+            if (h < lo || h > hi) continue;
+            float dx = (world::getTerrainHeight(x + 2, z) - world::getTerrainHeight(x - 2, z)) / 4, dz = (world::getTerrainHeight(x, z + 2) - world::getTerrainHeight(x, z - 2)) / 4;
+            float sl = std::sqrt(dx * dx + dz * dz);
+            if (sl > 0.9f && sl < 2.2f && dx / sl < -0.3f && sl > bs) { bs = sl; bx = x; bz = z; gx = dx / sl; gz = dz / sl; }
+          }
+          float x = bx - gx * 8, z = bz - gz * 8;   // downhill of the face, looking up at it
+          look(x, z, std::atan2(-gx, -gz), 0.12f)(); player::syncFeet();
+        }});
+      }
+      g.push_back({0, "shore", [=] {
+        restoreSeason(1, 2, 10.0f); forest::seasonJumped(); E.time = 10.0f; E.cutscene.dur = 0;
+        const Lake& L = world::LAKES[0];
+        look(L.x + L.r + 4, L.z, std::atan2(1.0f, 0.0f), -0.42f)(); player::syncFeet();
+      }});
+      g.push_back({0, "snowf", [=] {
+        restoreSeason(3, 3, 11.0f); forest::seasonJumped(); terrain_render::rebakeNow(); E.time = 11.0f; E.cutscene.dur = 0;
+        look(40, -60, 2.2f, -0.4f)(); player::syncFeet();
+      }});
+      // v1.3 user-report repro: night sky over the village (autumn 23:19), village leaves and drying rack (autumn 21:05 and day)
+      g.push_back({0, "skyn", [=] { restoreSeason(2, 3, 23.3f); forest::seasonJumped(); terrain_render::rebakeNow(); E.time = 23.3f; E.cutscene.dur = 0; look(-18.4f, 21.5f, 0.0f, 0.62f)(); player::syncFeet(); }});
+      g.push_back({0, "leafv", [=] { restoreSeason(2, 3, 21.1f); forest::seasonJumped(); terrain_render::rebakeNow(); E.time = 21.1f; E.cutscene.dur = 0; look(37.4f, 1.7f, 0.0f, -0.2f)(); player::syncFeet(); }});
+      g.push_back({0, "leafd", [=] { restoreSeason(2, 3, 14.0f); forest::seasonJumped(); terrain_render::rebakeNow(); E.time = 14.0f; E.cutscene.dur = 0; look(37.4f, 1.7f, 0.0f, -0.2f)(); player::syncFeet(); }});
+      for (int sd = 0; sd < 2; sd++)
+        g.push_back({0, sd ? "rackb" : "rack", [=] {
+          restoreSeason(2, 3, 15.0f); forest::seasonJumped(); E.time = 15.0f; E.cutscene.dur = 0;
+          float x, y, z, fx, fz;
+          if (!secrets::rackAt(0, x, y, z, fx, fz)) { secrets::addTestRack(40.0f, -63.0f, 0.0f); secrets::rackAt(0, x, y, z, fx, fz); }
+          float s = sd ? -1.0f : 1.0f, cx = x + fx * 2.6f * s, cz = z + fz * 2.6f * s;
+          look(cx, cz, std::atan2(-(x - cx), -(z - cz)), -0.12f)(); player::syncFeet();
+        }});
+      g.push_back({0, "washline", [=] {
+        restoreSeason(2, 4, 11.1f); forest::seasonJumped(); E.time = 11.1f; E.cutscene.dur = 0;
+        float x, y, z, fx, fz;
+        if (!secrets::rackAt(0, x, y, z, fx, fz)) { secrets::addTestRack(40.0f, -63.0f, 0.0f); }
+        look(36.6f, -59.6f, 0.0f, -0.05f)(); player::syncFeet();
+      }});
+        g.push_back({0, "villagea", [=] { restoreSeason(2, 4, 11.1f); forest::seasonJumped(); E.time = 11.1f; E.cutscene.dur = 0; look(4, 16, 0.3f, -0.12f)(); player::syncFeet(); }});
+        g.push_back({0, "templea", [=] { restoreSeason(2, 4, 11.1f); forest::seasonJumped(); E.time = 11.1f; E.cutscene.dur = 0; const Shrine& sh = world::SHRINES[0]; float x = sh.x + std::sin(sh.yaw) * 14, z = sh.z + std::cos(sh.yaw) * 14; look(x, z, sh.yaw, -0.1f)(); player::syncFeet(); }});
+      for (int nl = 0; nl < 2; nl++)
+        g.push_back({0, nl ? "leafair_off" : "leafair", [=] { restoreSeason(2, 4, 11.1f); forest::seasonJumped(); E.time = 11.1f; E.cutscene.dur = 0; look(68.6f, -39.1f, 3.6f, -0.02f)(); player::syncFeet(); }});
+      for (int si = 0; si < 2; si++)   // v1.3.5: nearest tall shrub to the player's spot, front and side
+        g.push_back({0, si ? "shrub_side" : "shrub", [=] { g_settings.adaptiveDetail = false; g_settings.detailScale = 1.0f; forest::markDirty(); restoreSeason(2, 4, 11.1f); forest::seasonJumped(); E.time = 11.1f; E.cutscene.dur = 0;
+          float bx = 0, bz = 0, bd = 1e9f; std::string bf; forest::forEachItem(1, [&](float x, float, float z, float, const std::string& f) { if (f.rfind("Tall Shrub", 0) != 0 || forest::isBlocked(x, z, 1) || world::pathDistance(x, z) < 4 || world::nearRoute(x, z) < 5) return; float d = std::hypot(x - 51, z); if (d < bd) { bd = d; bx = x; bz = z; bf = f; } });
+          float a = si ? 0.0f : 1.5708f; float cx = bx + std::sin(a) * 3.2f, cz = bz + std::cos(a) * 3.2f;
+          std::printf("shrub: %s at %.1f %.1f\n", bf.c_str(), bx, bz); look(cx, cz, a, -0.12f)(); player::syncFeet(); }});
+      for (int ui = 0; ui < 3; ui++)   // v1.3.6: the player's forest-edge spot by the village (overlay: 18 fps, leaves 41.7 ms), three headings
+        g.push_back({0, ui == 0 ? "userv0" : ui == 1 ? "userv1" : "userv2", [=] { restoreSeason(2, 6, 7.35f); forest::seasonJumped(); E.time = 7.35f; E.cutscene.dur = 0; look(51.0f, -0.2f, ui * 2.094f, 0.0f)(); player::syncFeet(); }});
+      g.push_back({0, "grasstop", [=] { restoreSeason(2, 6, 11.85f); forest::seasonJumped(); E.time = 11.85f; E.cutscene.dur = 0; look(-13.6f, -79.9f, 0.4f, -1.15f)(); player::syncFeet(); }});   // v1.3.6: user's meadow, looking down
+      g.push_back({0, "grasseye", [=] { restoreSeason(2, 6, 11.85f); forest::seasonJumped(); E.time = 11.85f; E.cutscene.dur = 0; look(-13.6f, -79.9f, 0.4f, -0.25f)(); player::syncFeet(); }});
+      g.push_back({0, "grasstop2", [=] { restoreSeason(2, 6, 8.05f); forest::seasonJumped(); E.time = 8.05f; E.cutscene.dur = 0; look(29.2f, -0.2f, 3.1f, -0.9f)(); player::syncFeet(); }});
+      for (int gi = 0; gi < 3; gi++)   // v1.3.6: the densest meadow near the village: looking down, mid, eye level
+        g.push_back({0, gi == 0 ? "grassd_top" : gi == 1 ? "grassd_mid" : "grassd_eye", [=] {
+          static float bx = 0, bz = 0; static bool found = false;
+          if (!found) { float bd = -1; for (float z = -300; z <= 300; z += 6) for (float x = -300; x <= 300; x += 6) { if (forest::isBlocked(x, z, 4) || world::pathDistance(x, z) < 5) continue; float d = forest::grassDensity(x, z) * (1.0f - world::forestDensity(x, z)); if (d > bd) { bd = d; bx = x; bz = z; } } found = true; std::printf("grassd: %.1f %.1f dens %.2f\n", bx, bz, bd); }
+          g_settings.adaptiveDetail = false; g_settings.detailScale = 1.0f; g_settings.grassAuto = 1.0f; forest::markDirty(); bx = 40; bz = -60; restoreSeason(2, 6, 11.85f); forest::seasonJumped(); E.time = 11.85f; E.cutscene.dur = 0; look(bx, bz, 2.2f, gi == 0 ? -1.15f : gi == 1 ? -0.6f : -0.12f)(); player::syncFeet(); }});
+      for (int ti = 0; ti < 2; ti++)   // v1.3.6: nearest baked photo-model tree (alder) to the village edge: whole tree, then under the crown
+        g.push_back({0, ti ? "mt_under" : "mt_tree", [=] {
+          g_settings.adaptiveDetail = false; g_settings.detailScale = 1.0f; forest::markDirty();
+          float bx = 0, bz = 0, bd = 1e9f; std::string bf;
+          forest::forEachItem(3, [&](float x, float, float z, float, const std::string& f) { if (f.rfind("mtree:", 0) != 0) return; float d = std::hypot(x - 60, z + 40); if (d < bd) { bd = d; bx = x; bz = z; bf = f; } });
+          std::printf("mt: %s at %.1f %.1f\n", bf.c_str(), bx, bz);
+          restoreSeason(1, 3, 10.5f); forest::seasonJumped(); E.time = 10.5f; E.cutscene.dur = 0;
+          float dist = ti ? 3.0f : 17.0f; float a = 0.6f;
+          look(bx + std::sin(a) * dist, bz + std::cos(a) * dist, a, ti ? 0.75f : 0.18f)(); player::syncFeet(); }});
+      for (int li = 0; li < 3; li++)   // v1.3.6: HW_LINEUP row (see forest.cpp), seen from 45 m, 22 m and from below a crown
+        g.push_back({0, li == 0 ? "lineup" : li == 1 ? "lineup_mid" : "lineup_up", [=] {
+          g_settings.adaptiveDetail = false; g_settings.detailScale = 1.0f; forest::markDirty();
+          float lx = 30, lz = -60, spc = 16; int n = 6;
+          if (const char* lu = std::getenv("HW_LINEUP")) { int L; char f[2048] = {}; std::sscanf(lu, "%d:%f:%f:%f:%2047[^\n]", &L, &lx, &lz, &spc, f); n = 1; for (const char* c = f; *c; c++) n += *c == ','; }
+          const char* tm = std::getenv("HW_LINEUPTIME"); float hr = tm ? (float)std::atof(tm) : 10.5f;
+          restoreSeason(1, 3, hr); forest::seasonJumped(); E.time = hr; E.cutscene.dur = 0;
+          float cx = lx + spc * (n - 1) * 0.5f;
+          if (li == 0) forest::forEachItem(3, [&](float x, float y, float z, float sc, const std::string& f) { if (std::fabs(z - lz) < 3 && x > lx - 3 && x < lx + spc * n) std::printf("lineup item %s at %.1f %.1f %.1f s %.2f\n", f.c_str(), x, y, z, sc); });
+          const float PI_ = 3.14159265f;   // from the north side, looking south: the sun lights the side we see
+          if (li == 0) look(cx, lz - 48, PI_, 0.1f)();
+          else if (li == 1) look(lx + spc * 1.5f, lz - 24, PI_, 0.12f)();
+          else look(lx + spc + 1.5f, lz - 3.0f, PI_, 0.9f)();
+          player::syncFeet(); }});
+      for (int di = 0; di < 3; di++)   // v1.3.6: one lineup tree (2nd in the row) from 10, 18 and 30 m
+        g.push_back({0, di == 0 ? "lu_d10" : di == 1 ? "lu_d18" : "lu_d30", [=] {
+          g_settings.adaptiveDetail = false; g_settings.detailScale = 1.0f; forest::markDirty();
+          float lx = 30, lz = -60, spc = 16;
+          if (const char* lu = std::getenv("HW_LINEUP")) { int L; char f[2048] = {}; std::sscanf(lu, "%d:%f:%f:%f:%2047[^\n]", &L, &lx, &lz, &spc, f); }
+          { int sa = 1, sb = 3; if (const char* se = std::getenv("HW_LUSEASON")) std::sscanf(se, "%d,%d", &sa, &sb); restoreSeason(sa, sb, 10.5f); }
+          forest::seasonJumped(); E.time = 10.5f; E.cutscene.dur = 0;
+          float dd = di == 0 ? 10.0f : di == 1 ? 18.0f : 30.0f;
+          float cxo = spc;   // HW_LUVIEW="x offset along the row, distance, pitch" overrides the view
+          float pit = 0.2f;
+          float yw = 3.14159265f;
+          if (const char* v = std::getenv("HW_LUVIEW")) { float a = 0, b = 0, c = 0, d = 0; int nr = std::sscanf(v, "%f,%f,%f,%f", &a, &b, &c, &d); if (nr >= 3) { cxo = a; dd = di == 0 ? b : di == 1 ? b * 1.8f : b * 0.45f; pit = c; } if (nr == 4 && d > 0.5f) { yw = 0.0f; dd = -dd; } }
+          look(lx + cxo, lz - dd, yw, pit)(); player::syncFeet();
+          std::printf("view yaw %.2f  sun dir %.2f %.2f %.2f\n", yw, render::frame.sunDir[0], render::frame.sunDir[1], render::frame.sunDir[2]); }});
+      for (int ui = 0; ui < 2; ui++)   // v1.3.7: the player's grass screenshots by the village (autumn day 6), looking down and level
+        g.push_back({0, ui ? "ugrass_eye" : "ugrass_down", [=] { g_settings.adaptiveDetail = false; g_settings.detailScale = 1.0f; forest::markDirty(); restoreSeason(1, 3, 16.0f); forest::seasonJumped(); E.time = 16.0f; E.cutscene.dur = 0; look(-11.6f, 10.0f, 0.6f, ui ? -0.12f : -1.0f)(); player::syncFeet(); }});
+      g.push_back({0, "uforest", [=] { g_settings.adaptiveDetail = false; g_settings.detailScale = 1.0f; forest::markDirty(); restoreSeason(2, 7, 7.2f); forest::seasonJumped(); E.time = 7.2f; E.cutscene.dur = 0; look(48.2f, 19.6f, 2.6f, -0.35f)(); player::syncFeet(); }});   // v1.3.8: player's forest-floor screenshot
+      for (int pi = 0; pi < 2; pi++)   // v1.3.11: player's white-plant screenshots (autumn 7/7, snowy), standing and stepped back
+        g.push_back({0, pi ? "uplants_back" : "uplants", [=] { g_settings.adaptiveDetail = false; forest::markDirty(); restoreSeason(2, 7, 11.9f); forest::seasonJumped(); E.time = 11.9f; E.cutscene.dur = 0; look(98.6f, pi ? 30.4f : 32.0f, 3.14159f, -0.3f)(); player::syncFeet(); }});
+      g.push_back({0, "uplantq", [=] { for (int L = 0; L < 4; L++) forest::forEachItem(L, [&](float x, float y, float z, float sc, const std::string& f) { if (std::hypot(x - 97.0f, z - 34.5f) < 4.0f) std::printf("near plant L%d %s at %.1f %.1f s %.2f\n", L, f.c_str(), x, z, sc); }); restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; look(97.3f, 32.9f, 0.0f, -0.3f)(); player::syncFeet(); }});
+      for (int wi = 0; wi < 15; wi++)   // v1.3.15: walk back from the player's jalapeno (98.5, 33.9) in 0.5 m steps
+        g.push_back({0, "uwalk" + std::to_string(wi), [=] { if (wi == 0) { if (const char* ur = std::getenv("HW_UNDERR")) { g_settings.undergrowthRadius = (float)std::atof(ur); forest::markDirty(); } restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; }
+          float d = 1.0f + 0.5f * wi; look(98.5f, 33.9f - d, 3.14159265f, -0.25f)(); player::syncFeet(); forest::dbgSlot("Jalapeno.glb", 98.5f, 33.9f); }});
+      g.push_back({0, "uplantq2", [=] { restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; look(96.7f, 31.8f, 0.0f, -0.3f)(); player::syncFeet(); }});
+      g.push_back({0, "uvillage_night", [=] { restoreSeason(3, 6, 17.7f); forest::seasonJumped(); E.time = 17.7f; E.cutscene.dur = 0; look(6.0f, 5.7f, 3.4f, -0.35f)(); player::syncFeet(); }});
+      g.push_back({0, "usertree", [=] { restoreSeason(2, 5, 7.0f); forest::seasonJumped(); E.time = 7.0f; E.cutscene.dur = 0; look(-376.9f, -402.6f, 1.5708f, 0.5f)(); player::syncFeet(); std::vector<float> nt; forest::nearTrees(-376.9f, -402.6f, 15, nt, 50); std::printf("usertree: %d trees within 15 m\n", (int)(nt.size() / 4)); }});
+      g.push_back({0, "treeup", [=] { restoreSeason(2, 5, 7.0f); forest::seasonJumped(); E.time = 7.0f; E.cutscene.dur = 0; look(68.6f, -39.1f, 3.6f, 0.75f)(); player::syncFeet(); }});
+      g.push_back({0, "plantc", [=] {
+        g_settings.adaptiveDetail = false; g_settings.detailScale = 0.8f; forest::markDirty();
+        restoreSeason(2, 4, 11.1f); forest::seasonJumped(); E.time = 11.1f; E.cutscene.dur = 0; look(35.0f, -56.4f, 2.2f, -0.35f)(); player::syncFeet(); }});
+      g.push_back({0, "under80", [=] {   // the player's settings: detail 80% (undergrowth swaps to cards much closer)
+        g_settings.adaptiveDetail = false; g_settings.detailScale = 0.8f; forest::markDirty();
+        restoreSeason(2, 4, 11.1f); forest::seasonJumped(); E.time = 11.1f; E.cutscene.dur = 0; look(40, -60, 2.2f, -0.05f)(); player::syncFeet(); }});
+      g.push_back({0, "reeds", [=] { restoreSeason(2, 4, 7.4f); forest::seasonJumped(); terrain_render::rebakeNow(); E.time = 7.4f; E.cutscene.dur = 0; float bx = 0, bz = 0, bd = 1e9f; for (float x = -400; x <= 400; x += 3) for (float z = -400; z <= 400; z += 3) { float rm = world::riverMask(x, z); float d = std::hypot(x + 27.7f, z - 19.8f); if (rm > 0.4f && rm < 0.65f && d < bd && world::waterHeightAt(x, z) <= world::getTerrainHeight(x, z)) { bd = d; bx = x; bz = z; } }
+          float cx = bx + 3.2f, cz = bz + 1.0f; look(cx, cz, std::atan2(-(bx - cx), -(bz - cz)), -0.12f)(); player::syncFeet(); }});
+      g.push_back({0, "reeds2", [=] { restoreSeason(1, 2, 11.0f); forest::seasonJumped(); terrain_render::rebakeNow(); E.time = 11.0f; E.cutscene.dur = 0; float bx = 0, bz = 0, bd = 1e9f; for (float x = -400; x <= 400; x += 3) for (float z = -400; z <= 400; z += 3) { float rm = world::riverMask(x, z); float d = std::hypot(x + 27.7f, z - 19.8f); if (rm > 0.4f && rm < 0.65f && d < bd && world::waterHeightAt(x, z) <= world::getTerrainHeight(x, z)) { bd = d; bx = x; bz = z; } }
+          float cx = bx - 2.5f, cz = bz - 2.0f; look(cx, cz, std::atan2(-(bx - cx), -(bz - cz)), -0.12f)(); player::syncFeet(); }});
+      {  // terrain-stamp test views (HW_TT): from outside, from its highest point, and down in a gully
+        auto ev = [](const char* k, float d) { const char* v = std::getenv(k); return v ? (float)std::atof(v) : d; };
+        float cx = ev("HW_TTX", 300), cz = ev("HW_TTZ", 260), S = ev("HW_TTS", 700);
+        for (int vi = 0; vi < 8; vi++) {
+          g.push_back({0, std::string("tt") + char('1' + vi), [=] {
+            restoreSeason(1, 2, 10.0f); E.time = (vi == 3 || vi == 6) ? 16.8f : 10.0f; E.cutscene.dur = 0;
+            float hx = cx, hz = cz, hh = -1e9f, lx = cx, lz = cz, lh = 1e9f;
+            for (float x = cx - S * 0.4f; x <= cx + S * 0.4f; x += 6) for (float z = cz - S * 0.4f; z <= cz + S * 0.4f; z += 6) {
+              float h = world::getTerrainHeight(x, z);
+              if (h > hh) { hh = h; hx = x; hz = z; }
+              if (h < lh) { lh = h; lx = x; lz = z; }
+            }
+            if (vi == 0) { float x = cx - S * 0.62f, z = cz - S * 0.62f; look(x, z, std::atan2(-(cx - x), -(cz - z)), -0.02f)(); }
+            else if (vi == 1 || vi == 3) look(hx, hz, std::atan2(-(cx - hx), -(cz - hz)) + (vi == 3 ? 2.2f : 0.0f), -0.12f)();
+            else if (vi == 2) look(lx, lz, std::atan2(-(hx - lx), -(hz - lz)), 0.08f)();
+            else if (vi == 4) look(cx, cz, std::atan2(-(hx - cx), -(hz - cz)), 0.05f)();                      // the middle, facing the high point
+            else if (vi == 5) look(cx, cz, std::atan2(-(hx - cx), -(hz - cz)) + 3.14159f, 0.0f)();            // the middle, facing away
+            else if (vi == 6) { float x = (cx + hx) * 0.5f + (hz - cz) * 0.3f, z = (cz + hz) * 0.5f - (hx - cx) * 0.3f; look(x, z, std::atan2(-(hx - x), -(hz - z)), 0.12f)(); }   // mid-slope, late sun
+            else { float x = cx + S * 0.9f, z = cz - S * 0.15f; look(x, z, std::atan2(-(cx - x), -(cz - z)), 0.02f)(); }   // far approach from another side
+          }});
+        }
+      }
       shots.insert(shots.end() - 1, g.begin(), g.end());
     }
     std::string only = platform::argValue("--shots");
@@ -1203,7 +1405,7 @@ int main(int argc, char** argv) {
         if (s.name == "end") pending.clear();
         for (auto& p : pending) { f += 2; keep.push_back({f, p.name, p.setup}); }
         pending.clear();
-        f = std::max(f + 70, 200);  // the first shot waits for the world to finish loading, as before
+        { static const int gap = std::getenv("HW_SHOTGAP") ? std::atoi(std::getenv("HW_SHOTGAP")) : 70; f = std::max(f + gap, 200); }  // the first shot waits for the world to finish loading, as before
         keep.push_back({f, s.name, s.setup});
       }
       shots = keep;
@@ -1341,6 +1543,10 @@ int main(int argc, char** argv) {
     if (g_pp.on) g_pp.begin();
     forest::profOpen = g_pp.on ? +[](const char* n) { return g_pp.open(n); } : nullptr;
     forest::profClose = g_pp.on ? +[](int i) { g_pp.close(i); } : nullptr;
+    if (g_prof) {   // v1.3.6: forest sub-passes in the profile too (time and shaded fragments)
+      forest::profOpen = +[](const char* n) { glFinish(); g_fpStack.push_back({n, platform::time(), gfx::triangles, (long long)gfx::drawCalls}); fragBegin(); return (int)g_fpStack.size() - 1; };
+      forest::profClose = +[](int i) { if (i < 0 || i != (int)g_fpStack.size() - 1) return; long long f = fragEnd(); glFinish(); auto e = g_fpStack.back(); g_fpStack.pop_back(); std::string k = std::string("  ") + e.n; g_profMs[k] += (platform::time() - e.t) * 1000; g_profFrag[k] += f; g_profVert[k] += g_lastVert; g_profTri[k] += gfx::triangles - e.tri; g_profDraw[k] += gfx::drawCalls - e.dr; };
+    }
     // pause menu freezes the world: game time, animals, villagers, wind
     float simDt = ((A.menuOpen || E.photo) && E.playing && !test) ? 0.0f : dt;
     PROF(player::update(simDt));
@@ -1348,6 +1554,7 @@ int main(int argc, char** argv) {
     updateWind(simDt);
     updateSeason(E.time);
     audio::setMusicPlaying(A.status == Status::Playing && !A.menuOpen);
+    audio::setPaused(A.menuOpen && E.playing && A.status == Status::Playing);
     audio::setMusicMuted(A.musicMuted);
     ambience::update(dt);
 
@@ -1416,6 +1623,7 @@ int main(int argc, char** argv) {
         float rate = want > expo ? 0.35f : 1.0f;
         expo += (want - expo) * std::min(1.0f, (float)dt * rate);
         render::frame.taa[1] = expo;
+        render::frame.taa[2] = (float)g_settings.surfaceFx;
       }
       if (!skipWorld) { lastVP = vpPlain; lastWind = render::frame.season2[2]; haveLast = true; }
     }
@@ -1550,6 +1758,18 @@ vec3 grade(vec3 c){
     c = mix(c, c * vec3(0.9, 1.0, 1.06), (1.0 - smoothstep(0.05, 0.4, L)) * 0.6);
     c = mix(c, c * vec3(1.05, 1.01, 0.93), smoothstep(0.55, 0.95, L) * 0.5 * w);
     c = mix(c, c * c * (3.0 - 2.0 * c), 0.12);
+    // v1.2 clear-air grade (photo look): vibrance lifts the duller colours more than the already rich ones, a clean
+    // blue sky deepens, and sunlit dry grass reads golden rather than yellow-green
+    float L2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    c = max(mix(vec3(L2), c, 1.0 + 0.12 * (1.0 - smoothstep(0.05, 0.45, sat))), 0.0);
+    float sky = smoothstep(0.03, 0.15, c.b - max(c.r, c.g)) * smoothstep(0.35, 0.6, L2);
+    c = mix(c, c * vec3(0.86, 0.94, 1.04), sky * 0.5);
+    float dry = smoothstep(0.02, 0.1, min(c.r, c.g) - c.b) * smoothstep(0.3, 0.6, L2) * smoothstep(-0.06, 0.04, c.g - c.r);
+    c = mix(c, c * vec3(1.04, 0.97, 0.9), dry * 0.25 * (1.0 - u_warm.y));
+    // v1.2 rain: flat grey light, muted cool colour, deeper darks (wet)
+    float L3 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(c, mix(vec3(L3), c, 0.72) * vec3(0.95, 0.99, 1.03), u_warm.y * 0.8);
   }
   return clamp(c, 0.0, 1.0);
 }
@@ -1715,7 +1935,7 @@ void main(){
         static const bool gradeOff = std::getenv("HW_NOGRADE") != nullptr;
         Vec3 sd = sky::sunDir();
         float warm = gradeOff ? 0.0f : std::max(0.0f, std::min(1.0f, E.daylight * 1.4f)) * (0.5f + 0.5f * (1.0f - std::min(1.0f, std::max(0.0f, sd.y / 0.6f))));
-        up.set3f("u_warm", warm, 0.0f, gradeOff ? 0.0f : 1.0f);
+        up.set3f("u_warm", warm, std::min(1.0f, sky::rainAmount() / 0.4f), gradeOff ? 0.0f : 1.0f);
       }
       glActiveTexture(GL_TEXTURE0);
       glBindTexture(GL_TEXTURE_2D, presentTex);
@@ -1803,10 +2023,18 @@ void main(){
         if (frames == 380) platform::requestClose();
       }
     }
+    static const bool profShots = std::getenv("HW_PROFSHOTS") != nullptr;   // v1.3.6: per-pass time + shaded fragments for every shot
+    if (test && profShots && shotIdx < shots.size() && frames == shots[shotIdx].frame - 1 && !shots[shotIdx].name.empty()) { g_profMs.clear(); g_profTri.clear(); g_profDraw.clear(); g_profFrag.clear(); g_profVert.clear(); g_prof = true; }
     if (test && shotIdx < shots.size() && frames == shots[shotIdx].frame) {
+      if (profShots && g_prof) {
+        double px = (double)platform::width() * platform::height();
+        std::printf("PROF %s (%dx%d)\n", shots[shotIdx].name.c_str(), platform::width(), platform::height());
+        for (auto& kv : g_profMs) if (kv.second >= 0.5 || g_profFrag[kv.first] > 0) std::printf("prof %-34s %8.1f ms %9lld tri %5lld draws  frag %6.2f/px  vert %7lldk\n", kv.first.substr(0, 34).c_str(), kv.second, g_profTri[kv.first], g_profDraw[kv.first], g_profFrag[kv.first] / px, g_profVert[kv.first] / 1000);
+        g_prof = false;
+      }
       if (!shots[shotIdx].name.empty() && shots[shotIdx].name != "end") {
         int sf = statFrames + 1;
-        std::printf("STAT %s tris=%lld draws=%d inst=%d cull=%.0f haze=%.2f\n", shots[shotIdx].name.c_str(), gfx::triangles / sf, gfx::drawCalls / sf, forest::instanceCount(), envmap::g_cullQ, envmap::hazeAt(render::cam.pos.x, render::cam.pos.z));
+        std::printf("STAT %s grass cards=%d (~%dk tris incl. culled) tris=%lld draws=%d inst=%d cull=%.0f haze=%.2f\n", shots[shotIdx].name.c_str(), grass::bladeCount(), grass::bladeCount() * 4 / 1000, gfx::triangles / sf, gfx::drawCalls / sf, forest::instanceCount(), envmap::g_cullQ, envmap::hazeAt(render::cam.pos.x, render::cam.pos.z));
         std::fflush(stdout);
       }
       if (!shots[shotIdx].name.empty() && shots[shotIdx].name != "end") screenshot(selftest + "/" + shots[shotIdx].name + ".png");
@@ -1860,7 +2088,7 @@ void main(){
       // The sleep-based limiter and vsync used to beat against each other: frames landed on 33 or 50 ms, averaging
       // ~38 ms (26 fps) with a 30 fps cap, even when CPU and GPU each needed only ~10 ms
       int every = 0;
-      static int missN = 0, frN = 0; static bool noEvery = false;   // v0.9.99: swap-every-2 turns one late frame into a 50 ms frame
+      static int missN = 0, frN = 0; static bool noEvery = true;    // v1.3.11: always swap every refresh and pace the cap with the timer: a late frame now shows 17 ms late instead of dropping 30 -> 20 fps   // v0.9.99: swap-every-2 turns one late frame into a 50 ms frame
       if (++frN >= 120) { if (missN > 6) noEvery = true; missN = frN = 0; }
       if (cap > 0 && platform::time() - t > 1.15 / cap) missN++;
       if (!noEvery && g_settings.vsync && cap > 0 && hz > cap) { int k = (int)std::lround((double)hz / cap); if (k >= 2 && std::abs(hz - k * cap) <= 1) every = k; }   // 59/60/61 Hz all count
@@ -1891,7 +2119,10 @@ void main(){
       fs.gpuMs = gpuN ? (float)(gpuAcc / gpuN) : 0;
       // v0.9.99: the tuners judge the work, not the clock: an idle card that clocked itself down reads 2-3x slower and
       // used to trim detail to the floor at once (and never give it back with Eco on)
-      float gpuEff = fs.gpuMs / (float)g_clockK;
+      // v1.3.6: ...but only for an idle card. A card that is busy most of the frame and still slow is held back by heat
+      // or its power limit: that is real load, and dividing it away kept detail at 100% at 18 fps on a laptop Quadro
+      bool gpuBusy = fs.ms > 0 && fs.gpuMs > fs.ms * 0.7f;
+      float gpuEff = gpuBusy ? fs.gpuMs : fs.gpuMs / (float)g_clockK;
       static double playT = 0; playT = E.playing ? playT + statT : 0;
       { float bms = 1000.0f / std::max(30.0f, g_settings.fpsLimit > 0 ? std::min((float)g_settings.fpsLimit, (float)platform::refreshRate()) : (float)platform::refreshRate());
         if (g_settings.eco) bms *= 0.5f;
@@ -1931,8 +2162,10 @@ void main(){
         else over = under = 0;
         if (over >= 1.0f) {
           over = 0;
-          if (gr > tr * 0.6 && g_settings.grassAuto > 0.6f) g_settings.grassAuto = std::max(0.6f, g_settings.grassAuto - 0.1f);
-          else if (g_settings.detailScale > 0.45f) { g_settings.detailScale = std::max(0.45f, g_settings.detailScale - 0.1f); forest::markDirty(); }
+          // v1.3.9: floors raised (grass 0.6 -> 0.85, detail 0.45 -> 0.75): lower values thinned the meadows to scattered
+          // tufts and pulled the plant rings in to a few metres; render resolution takes the rest
+          if (gr > tr * 0.6 && g_settings.grassAuto > 0.85f) g_settings.grassAuto = std::max(0.85f, g_settings.grassAuto - 0.05f);
+          // v1.3.10: object detail is never moved while playing (fixed swap distances, like console games): resolution and grass only
         } else if (under >= 4.0f) {
           under = 0;
           if (g_settings.grassAuto < 1.0f && g_settings.grassAuto <= g_settings.detailScale) g_settings.grassAuto = std::min(1.0f, g_settings.grassAuto + 0.05f);
@@ -1951,7 +2184,7 @@ void main(){
         else if (gpuEff < budget * 0.6f) dFast += (float)statT, dSlow = 0;
         else dSlow = dFast = 0;
         float& ds = g_settings.detailScale;
-        if (dSlow >= 3.0f && ds > 0.6f) { ds = std::max(0.6f, ds - 0.1f); dSlow = 0; forest::markDirty(); }  // slower, shallower: no detail churn
+        if (false && dSlow >= 3.0f && ds > 0.75f) { ds = std::max(0.75f, ds - 0.05f); dSlow = 0; forest::markDirty(); }   // v1.3.10: fixed  // slower, shallower: no detail churn
         else if (dFast >= 4.0f && ds < 1.0f) { ds = std::min(1.0f, ds + 0.05f); dFast = 0; forest::markDirty(); }
       }
       if (g_settings.adaptiveQuality && !test && E.playing) {
@@ -1973,7 +2206,7 @@ void main(){
           // the grass radius itself is never touched any more: shrinking it pulled the dense near grass in to ~8 m
           // (and was saved to config.ini, so it stayed small next session). Only undergrowth and the far grass trim.
           g_settings.undergrowthRadius *= 0.88f;
-          g_settings.grassAuto = std::max(0.6f, g_settings.grassAuto - 0.1f);
+          g_settings.grassAuto = std::max(0.85f, g_settings.grassAuto - 0.05f);
           forest::markDirty();
           slowT = 0;
         } else if (fastT > 3 && renderScale < baseScale()) {

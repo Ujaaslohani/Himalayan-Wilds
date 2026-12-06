@@ -22,6 +22,7 @@ void shutdown();
 void scareBirds(const Vec3& from);
 void warmPrograms();
 float rainAmount();
+float lightningFlash();   // v1.3.2: 0..1, the flash of a lightning strike (villagers flinch)
 float blizzard();  // 0..1 winter blizzard strength
 float fogBank();   // 0..1 morning valley fog  // birds burst out of nearby trees
 }

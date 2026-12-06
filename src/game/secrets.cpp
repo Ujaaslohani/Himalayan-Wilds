@@ -612,11 +612,13 @@ void main(){
   float w = a_col.a;
   vec3 p = a_pos;
   vec2 wd = normalize(u_windDir + vec2(1e-4));
-  float ph = u_clock * (4.0 + 3.0 * u_windS) + p.x * 2.1 + p.z * 1.7 + p.y * 3.0;
-  float amp = (0.05 + 0.16 * min(u_windS, 2.0)) * w;
-  p.xz += wd * amp * (0.8 + 0.4 * sin(ph * 0.37));
-  p += vec3(-wd.y, 0.0, wd.x) * sin(ph) * amp * 0.5;
-  p.y += amp * 0.4 * min(u_windS, 1.5) + sin(ph * 1.3) * amp * 0.15;
+  // v1.3.4: calmer: the cloth leans downwind and swings slowly, with one soft wave travelling down it (the old fast
+  // per-vertex phase crumpled it and made it shake irregularly)
+  float ph = u_clock * (1.7 + 0.9 * min(u_windS, 2.0)) + p.x * 0.6 + p.z * 0.5 + p.y * 1.1;
+  float amp = (0.035 + 0.075 * min(u_windS, 2.0)) * w;
+  p.xz += wd * amp * (1.0 + 0.25 * sin(ph * 0.45));
+  p += vec3(-wd.y, 0.0, wd.x) * sin(ph) * amp * 0.3;
+  p.y += amp * 0.3 * min(u_windS, 1.5) + sin(ph * 1.1) * amp * 0.08;
   v_wpos = p; v_col = srgbToLinear(a_col.rgb); v_nrm = a_nrm.xyz;
   vec4 vp = u_view * vec4(p, 1.0);
   v_depth = -vp.z;
@@ -629,8 +631,12 @@ out vec4 fragColor;
 void main(){
   vec3 n = normalize(v_nrm);
   if (!gl_FrontFacing) n = -n;
+  // v1.3.2 thin cloth: the side away from the sun is lit through the fabric (it went near-black before), so light it as
+  // if it faced the sun, dimmed by what the cloth lets through, and keep the folds' shading from the normal
+  float back = dot(n, u_sunDir.xyz) < 0.0 ? 1.0 : 0.0;
+  vec3 nl = back > 0.5 ? reflect(n, normalize(vec3(u_sunDir.x, 0.0, u_sunDir.z) + vec3(1e-4))) : n;
   float sh = shadowAt(v_wpos, n);
-  vec3 lit = lambert(v_col, n, sh);
+  vec3 lit = lambert(v_col, nl, sh) * mix(1.0, 0.62, back);
   lit += v_col * u_sunCol.rgb * pow(max(dot(-normalize(u_camPos - v_wpos), u_sunDir.xyz), 0.0), 4.0) * 0.35 * sh;   // thin cloth: the sun shines through
   vec3 c = outColor(lit);
   c = mix(c, fogTint(v_wpos), fogObject(v_wpos, v_depth));
@@ -688,26 +694,107 @@ static void buildFlags() {
     }
     hi++;
   }
-  static const char* CL[6] = {"#8c2f2f", "#d8cfbc", "#3d4f6b", "#7a6a3a", "#b05a2a", "#5b6e4a"};
+  // v1.3.2 the washing line: real garments instead of flat panels: a kurta (body and sleeves), a Kullu shawl folded
+  // over the line with patterned borders and a fringe, salwar trousers, a checked cloth; each one a grid with soft
+  // vertical folds that deepen toward the hem, clothes pegs on the line, and vertex weights so the hems move most
+  auto sheet = [&](auto pos, int nu, int nv, auto col, float wTop, float wBot) {
+    uint32_t base = (uint32_t)V.size();
+    for (int j = 0; j <= nv; j++)
+      for (int i = 0; i <= nu; i++) {
+        float u = (float)i / nu, v = (float)j / nv;
+        Vec3 p = pos(u, v);
+        float e = 1.0f / 64;
+        Vec3 du = pos(std::min(u + e, 1.0f), v) - pos(std::max(u - e, 0.0f), v), dv = pos(u, std::min(v + e, 1.0f)) - pos(u, std::max(v - e, 0.0f));
+        Vec3 n = du.cross(dv).normalized();
+        VtxP3C4N4 vt{}; vt.p[0] = p.x; vt.p[1] = p.y; vt.p[2] = p.z; vt.c = pk(col(u, v), wTop + (wBot - wTop) * v);
+        vt.n[0] = (int8_t)(n.x * 127); vt.n[1] = (int8_t)(n.y * 127); vt.n[2] = (int8_t)(n.z * 127);
+        V.push_back(vt);
+      }
+    for (int j = 0; j < nv; j++)
+      for (int i = 0; i < nu; i++) {
+        uint32_t a = base + j * (nu + 1) + i, b = a + 1, c = a + nu + 1, d = c + 1;
+        I.insert(I.end(), {a, c, b, b, c, d});
+      }
+  };
+  static const char* KURTA[4] = {"#d8cfbc", "#8c2f2f", "#3d4f6b", "#b5893a"};
+  static const char* SHAWL[4] = {"#2a2f45", "#7a2a2a", "#d9d2c0", "#3a5a40"};
+  static const char* BORDER[4] = {"#d8a12c", "#2f7a8a", "#c0302a", "#e0c040"};
+  static const char* SALWAR[3] = {"#4f5d3c", "#6b4a6e", "#c9b48a"};
   for (size_t r = 0; r < g_racks.size(); r++) {   // a washing line beside two of every three racks
     const Mat4& m = g_racks[r];
     if (r % 3 == 2) continue;
-    Vec3 P0 = m.transformPoint({-2.0f, 0, 0.6f}), P1 = m.transformPoint({-4.6f, 0, 0.9f});
+    Vec3 P0 = m.transformPoint({-2.0f, 0, 0.6f}), P1 = m.transformPoint({-4.8f, 0, 0.9f});
     float g0 = world::getTerrainHeight(P0.x, P0.z), g1 = world::getTerrainHeight(P1.x, P1.z);
-    Vec3 A(P0.x, g0 + 1.75f, P0.z), B(P1.x, g1 + 1.75f, P1.z);
+    Vec3 A(P0.x, g0 + 1.8f, P0.z), B(P1.x, g1 + 1.8f, P1.z);
     Vec3 dir = (B - A).normalized(); Vec3 side(-dir.z, 0, dir.x);
     for (auto& q : {std::make_pair(A, g0), std::make_pair(B, g1)}) {
       Vec3 t = q.first, b(q.first.x, q.second, q.first.z);
-      quad(t + side * 0.035f, t - side * 0.035f, b + side * 0.045f, b - side * 0.045f, pk("#5a4128", 0), pk("#5a4128", 0));
+      quad(t + side * 0.035f, t - side * 0.035f, b + side * 0.045f, b - side * 0.045f, pk("#7a5a3a", 0), pk("#7a5a3a", 0));
+      quad(t + dir * 0.035f, t - dir * 0.035f, b + dir * 0.045f, b - dir * 0.045f, pk("#7a5a3a", 0), pk("#7a5a3a", 0));
     }
-    rope(A, B, 0.12f, pts, 8);
-    int k = 0;
-    for (float t = 0.12f; t < 0.85f; t += 0.24f, k++) {   // shirts, a shawl, a cloth: different widths and drops
-      Vec3 a = Vec3::lerp(A, B, t), b = Vec3::lerp(A, B, t + 0.17f);
-      a.y -= 0.12f * 4 * t * (1 - t); b.y -= 0.12f * 4 * (t + 0.17f) * (1 - t - 0.17f);
-      float drop = 0.45f + 0.25f * ((r + k) % 3);
-      const char* c = CL[(r * 3 + k) % 6];
-      quad(a, b, a - Vec3(0, drop, 0), b - Vec3(0, drop, 0), pk(c, 0.03f), pk(c, 0.8f));
+    const float SAG = 0.2f;
+    rope(A, B, SAG, pts, 10);
+    auto lineAt = [&](float t) { Vec3 p = Vec3::lerp(A, B, t); p.y -= SAG * 4 * t * (1 - t); return p; };
+    auto peg = [&](float t) {
+      Vec3 p = lineAt(t) + Vec3(0, 0.03f, 0);
+      quad(p + dir * 0.012f + side * 0.012f, p - dir * 0.012f + side * 0.012f, p + dir * 0.012f + side * 0.012f - Vec3(0, 0.08f, 0), p - dir * 0.012f + side * 0.012f - Vec3(0, 0.08f, 0), pk("#a88a5a", 0.02f), pk("#a88a5a", 0.04f));
+    };
+    uint32_t h = (uint32_t)r * 2654435761u;
+    float t0 = 0.08f;
+    for (int k = 0; k < 4 && t0 < 0.9f; k++) {
+      int type = (int)((h >> (k * 3)) + k) % 4;
+      float wid = type == 1 ? 0.62f : type == 0 ? 0.48f : type == 2 ? 0.4f : 0.34f;
+      float t1 = std::min(0.94f, t0 + wid / (B - A).length());
+      Vec3 a = lineAt(t0), b = lineAt(t1);
+      float ph = (float)((h >> (k * 5)) & 15);
+      // folds: ripples across the width, deeper toward the hem; the cloth hangs slightly away from the rope
+      auto fold = [&](float u, float v, float depth) { return side * (depth * (0.3f + 0.7f * v) * std::sin(u * 6.2832f * 2.3f + ph) + 0.01f); };
+      if (type == 0) {   // kurta: body hangs from the shoulders, sleeves angle down at the sides
+        const char* c = KURTA[(r + k) % 4];
+        float drop = 0.85f;
+        sheet([&](float u, float v) { Vec3 p = Vec3::lerp(a, b, 0.15f + 0.7f * u); p.y -= v * drop; return p + fold(u, v, 0.03f); }, 6, 8,
+              [&](float, float) { return c; }, 0.03f, 0.85f);
+        for (int sl = 0; sl < 2; sl++) {
+          Vec3 sh0 = Vec3::lerp(a, b, sl ? 0.85f : 0.15f), dirS = sl ? dir : dir * -1.0f;
+          sheet([&](float u, float v) { Vec3 p = sh0 + dirS * (0.28f * u) - Vec3(0, 0.22f * u + v * 0.2f, 0) + dirS * (-0.05f * v); return p + side * (0.012f * std::sin(u * 7 + ph)); }, 3, 2,
+                [&](float, float) { return c; }, 0.1f, 0.6f);
+        }
+        peg(t0 + (t1 - t0) * 0.2f); peg(t0 + (t1 - t0) * 0.8f);
+      } else if (type == 1) {   // Kullu shawl folded over the line: front and back layers, patterned border, fringe
+        const char* c = SHAWL[(r + k) % 4]; const char* bc = BORDER[(r * 3 + k) % 4];
+        float drop = 0.75f;
+        auto pat = [&](float u, float v) -> const char* {
+          if (v > 0.78f) {   // the border: two bands with a stepped diamond row between them
+            if (v < 0.82f || v > 0.95f) return bc;
+            float dz = std::fabs(std::fmod(u * 9.0f, 1.0f) - 0.5f) * 2;
+            return std::fabs(v - 0.885f) < 0.06f * (1 - dz) ? bc : c;
+          }
+          return c;
+        };
+        for (int layer = 0; layer < 2; layer++) {
+          float off = layer ? -0.035f : 0.035f, dr = layer ? drop * 0.85f : drop;
+          sheet([&](float u, float v) { Vec3 p = Vec3::lerp(a, b, u); p.y -= v * dr - 0.02f; return p + side * off + fold(u, v, 0.025f) * (layer ? -1.0f : 1.0f); }, 9, 12, pat, 0.02f, 0.8f);
+        }
+        for (int fr = 0; fr < 14; fr++) {   // fringe threads
+          float u = (fr + 0.5f) / 14;
+          Vec3 p = Vec3::lerp(a, b, u) - Vec3(0, drop - 0.02f, 0) + side * 0.035f + fold(u, 1, 0.025f);
+          quad(p - dir * 0.006f, p + dir * 0.006f, p - dir * 0.006f - Vec3(0, 0.07f, 0), p + dir * 0.006f - Vec3(0, 0.07f, 0), pk(bc, 0.8f), pk(bc, 1.0f));
+        }
+      } else if (type == 2) {   // salwar: two legs from a waistband
+        const char* c = SALWAR[(r + k) % 3];
+        for (int lg = 0; lg < 2; lg++) {
+          float u0 = lg ? 0.52f : 0.0f;
+          sheet([&](float u, float v) { Vec3 p = Vec3::lerp(a, b, u0 + 0.48f * u - (lg ? -0.04f : 0.04f) * v); p.y -= v * 0.95f; return p + fold(u, v, 0.02f); }, 3, 8,
+                [&](float, float v) { return v < 0.07f ? "#d8cfbc" : c; }, 0.03f, 0.9f);
+        }
+        peg(t0 + (t1 - t0) * 0.1f); peg(t0 + (t1 - t0) * 0.9f);
+      } else {   // a woven cloth: coloured bands (squares would blur into diagonals between the vertices)
+        const char* c1 = (r + k) % 2 ? "#b03a2e" : "#2e5a8a";
+        sheet([&](float u, float v) { Vec3 p = Vec3::lerp(a, b, u); p.y -= v * 0.5f; return p + fold(u, v, 0.02f); }, 6, 15,
+              [&](float, float v) { int cy = (int)(v * 15); return (cy % 5 == 1 || cy % 5 == 2) ? c1 : cy % 5 == 4 ? "#d8a12c" : "#e8e2d2"; }, 0.03f, 0.85f);
+        peg(t0 + (t1 - t0) * 0.15f); peg(t0 + (t1 - t0) * 0.85f);
+      }
+      t0 = t1 + 0.05f;
     }
   }
   g_flagMesh.destroy();
@@ -727,6 +814,13 @@ static void drawFlags() {
   g_flagMesh.draw();
   if (cull) glEnable(GL_CULL_FACE);
 }
+bool rackAt(size_t i, float& x, float& y, float& z, float& fx, float& fz) {
+  if (i >= g_racks.size()) return false;
+  const Mat4& m = g_racks[i];
+  x = m.m[12]; y = m.m[13]; z = m.m[14]; fx = m.m[8]; fz = m.m[10];
+  return true;
+}
+void addTestRack(float x, float z, float rot) { g_racks.push_back(Mat4::compose({x, world::getTerrainHeight(x, z), z}, Quat::axisAngle({0, 1, 0}, rot), {1, 1, 1})); g_flagSig = (size_t)-1; }
 void drawRacks() {
   drawFlags();
   if (season.snow > 0.35f && !g_ice.empty()) {   // icicles in winter
@@ -742,23 +836,65 @@ void drawRacks() {
   }
   if (g_racks.empty()) return;
   if (!g_rackMesh.valid()) {
-    // Himalayan drying rack: two posts and poles; strings of red chillies, yellow maize cobs tied by their husks,
-    // and a bundle of herbs hung to dry
+    // v1.3 Himalayan drying rack: an A-frame of rough poles lashed with rope at each end, a ridge pole and a middle pole;
+    // full strings of chillies (mixed reds, green caps) hung from the ridge, bundles of multicoloured maize with the
+    // husks peeled back and tied over the middle pole, two herb bundles, and a woven basket of chillies at its foot
     Shape r;
-    for (int sd = -1; sd <= 1; sd += 2) r.rod("#5a4128", {sd * 0.8f, 0, 0}, {sd * 0.8f, 1.9f, 0}, 0.045f, 0.04f, 5);
-    r.rod("#6b4c2e", {-0.9f, 1.82f, 0}, {0.9f, 1.82f, 0}, 0.035f, 0.035f, 5);
-    r.rod("#6b4c2e", {-0.9f, 1.25f, 0}, {0.9f, 1.25f, 0}, 0.03f, 0.03f, 5);
-    for (int k = 0; k < 5; k++) {   // chilli strings from the top pole
-      float x = -0.6f + k * 0.3f;
-      r.rod("#8a7a5a", {x, 1.82f, 0}, {x, 1.3f, 0}, 0.005f, 0.005f, 3);
-      for (int j = 0; j < 7; j++) r.cone(j % 3 ? "#b3261e" : "#8e1c16", {x + 0.02f * ((j & 1) ? 1 : -1), 1.78f - j * 0.07f, 0.02f * ((j % 3) - 1)}, 0.025f, 0.09f, 4, {PI, 0, 0.3f * ((j & 1) ? 1 : -1)});
+    uint32_t rs = 0x9e3779b9u;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return (rs & 0xffff) / 65536.0f; };
+    static const char* BARK[] = {"#86643f", "#7a5a38", "#906c46"};
+    static const char* RED[] = {"#b3261e", "#c2321f", "#8e1c16", "#a3221a", "#d0442a"};
+    static const char* CORN[] = {"#e0b23a", "#d49a2a", "#c9772a", "#9b3b22", "#e6c45a"};
+    for (int sd = -1; sd <= 1; sd += 2)
+      for (int lg = -1; lg <= 1; lg += 2) {
+        r.rod(BARK[(sd + lg + 2) % 3], {sd * 0.95f, 0, lg * 0.3f}, {sd * 0.95f, 2.05f, -lg * 0.03f}, 0.05f, 0.038f, 6);
+      }
+    for (int sd = -1; sd <= 1; sd += 2) {
+      r.ball("#a08a5c", {sd * 0.95f, 1.93f, 0}, {0.07f, 0.06f, 0.07f});                  // rope lashing at the apex
+      r.rod("#8a7650", {sd * 0.95f, 0.5f, -0.21f}, {sd * 0.95f, 0.5f, 0.21f}, 0.022f, 0.022f, 5);  // brace between the legs
     }
-    for (int k = 0; k < 4; k++) {   // maize cobs hanging from the lower pole
-      float x = -0.55f + k * 0.37f;
-      r.ball(k % 2 ? "#e0b23a" : "#d49a2a", {x, 1.07f, 0}, {0.05f, 0.14f, 0.05f});
-      r.ball("#cdbf8a", {x, 1.22f, 0.02f}, {0.04f, 0.05f, 0.025f});
+    r.rod("#94714a", {-1.2f, 1.95f, 0}, {1.2f, 1.95f, 0}, 0.045f, 0.04f, 7);   // ridge pole
+    r.rod("#8a6842", {-1.05f, 1.3f, 0}, {1.05f, 1.3f, 0}, 0.035f, 0.035f, 7);  // middle pole
+    for (int k = 0; k < 7; k++) {   // chilli strings from the ridge
+      float x = -0.78f + k * 0.26f, len = 0.5f + rnd() * 0.15f;
+      r.rod("#8a7a5a", {x, 1.95f, 0}, {x, 1.95f - len, 0}, 0.004f, 0.004f, 3);
+      int n = (int)(len / 0.045f);
+      for (int j = 0; j < n; j++) {
+        float a = j * 2.4f + k, y = 1.9f - j * 0.045f, t = 0.25f + rnd() * 0.35f;
+        Vec3 c = {x + std::cos(a) * 0.028f, y, std::sin(a) * 0.028f};
+        r.cone(RED[(int)(rnd() * 5) % 5], c, 0.021f, 0.1f + rnd() * 0.03f, 5, {PI + std::sin(a) * t, 0, std::cos(a) * t});
+        r.ball("#4a5a24", {c.x, y + 0.008f, c.z}, {0.012f, 0.01f, 0.012f});
+      }
     }
-    r.ball("#5f7a3a", {0.62f, 1.62f, 0.02f}, {0.09f, 0.16f, 0.08f});   // herb bundle
+    for (int k = 0; k < 5; k++) {   // maize bundles over the middle pole
+      float x = -0.72f + k * 0.36f;
+      int nc = 2 + (k % 2);
+      r.rod("#cdbf8a", {x, 1.33f, 0}, {x, 1.2f, 0}, 0.025f, 0.02f, 5);   // the knot of husks over the pole
+      for (int c = 0; c < nc; c++) {
+        float ox = (c - (nc - 1) * 0.5f) * 0.075f, oz = (c % 2 ? 0.025f : -0.025f), tilt = ox * 2.2f;
+        Vec3 cp = {x + ox, 1.0f, oz};
+        r.ball(CORN[(int)(rnd() * 5) % 5], cp, {0.048f, 0.14f, 0.048f}, {0, 0, tilt}, 2);
+        for (int hk = 0; hk < 3; hk++) {   // husk leaves peeled back over the top
+          float ha = hk * 2.09f + k;
+          r.cone(hk ? "#d8c890" : "#c9b878", {cp.x + std::cos(ha) * 0.03f, 1.18f, cp.z + std::sin(ha) * 0.03f}, 0.03f, 0.14f, 4,
+                 {std::sin(ha) * 0.35f, 0, -std::cos(ha) * 0.35f + tilt}, {1, 1, 0.35f});
+        }
+      }
+    }
+    for (int b = 0; b < 2; b++) {   // herb bundles, stalks tied at the top
+      float x = b ? 0.88f : -0.88f;
+      for (int st = 0; st < 6; st++) {
+        float a = st * 1.05f;
+        r.rod("#6b6a34", {x, 1.3f, 0}, {x + std::cos(a) * 0.06f, 0.98f, std::sin(a) * 0.06f}, 0.006f, 0.006f, 3);
+      }
+      r.ball(b ? "#5f7a3a" : "#6f7d3e", {x, 1.04f, 0.0f}, {0.1f, 0.12f, 0.09f}, {0, 0, 0}, 2);
+      r.ball("#a08a5c", {x, 1.29f, 0}, {0.03f, 0.03f, 0.03f});
+    }
+    // woven basket of chillies at the foot
+    r.tube("#8a6a3a", {0.45f, 0.13f, 0.42f}, 0.23f, 0.17f, 0.26f, 10);
+    r.tube("#6e5430", {0.45f, 0.26f, 0.42f}, 0.24f, 0.24f, 0.03f, 10);   // rim
+    r.ball("#b3261e", {0.45f, 0.25f, 0.42f}, {0.2f, 0.06f, 0.2f}, {0, 0, 0}, 2);
+    for (int c = 0; c < 6; c++) { float a = c * 1.05f; r.cone(RED[c % 5], {0.45f + std::cos(a) * 0.12f, 0.3f, 0.42f + std::sin(a) * 0.12f}, 0.02f, 0.1f, 5, {PI * 0.5f, a, 0}); }
     g_rackMesh = uploadMesh(r.build(true));
   }
   Shader& sh = render::object(VFmt::P3C4N4, IM_NONE, SeasonKind::None, 0);

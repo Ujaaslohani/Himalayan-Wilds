@@ -3,6 +3,7 @@
 
 namespace player {
 void reset();
+void syncFeet();   // after moving E.player.pos directly (test shots): feet follow, no fall or wall check
 void update(float dt);
 Vec3 velocity();
 float stridePhase();   // walk cycle (one step per pi)   // horizontal, m/s

@@ -11,4 +11,5 @@ GLuint bakeTexture();
 GLuint colorTexture();
 const char* groundCommon();
 int patchCount();
+void rebakeNow();   // finish the next season ground re-bake at once (test shots)
 }

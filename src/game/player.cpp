@@ -183,6 +183,12 @@ std::string promptText() {
 
 namespace player {
 
+void syncFeet() {
+  g_feetY = E.player.pos.y - 1.7f;
+  g_vel = {0, 0, 0};
+  E.player.velY = 0;
+}
+
 void reset() {
   g_feetY = world::getTerrainHeight(0, 9);
   g_eyeH = 1.65f;

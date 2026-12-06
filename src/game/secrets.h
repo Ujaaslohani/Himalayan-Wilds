@@ -9,6 +9,8 @@ void update(float dt);
 void draw();
 void drawShadow();
 void roofPerches(std::vector<Vec3>& out);   // v1.1.8: home roof tops (birds perch there)
+bool rackAt(size_t i, float& x, float& y, float& z, float& fx, float& fz);  // test shots: rack position and its local +z axis
+void addTestRack(float x, float z, float rot);    // test shots: a rack where the camera can see it
 void drawRacks();                                  // v1.1.3: chilli / maize drying racks beside homes
 void drawSmoke();                                  // chimney smoke (transparent pass)
 void drawCave();                                   // after the terrain: the tunnel behind the falls

@@ -1,3 +1,4 @@
+// glsl.h (folder: src/render)
 #pragma once
 
 namespace glsl {
@@ -51,6 +52,7 @@ layout(std140) uniform Frame {
 #define u_rain u_shadowMix.y
 #define u_volFog u_shadowMix.z
 #define u_forestIn u_shadowMix.w
+#define u_fxQ u_taa.z       // v1.3.5: surface detail setting (0 low, 1 medium, 2 high)
 #define u_exposure u_taa.y   // v1.1.5: eye adaptation (0 = off)
 #define PI 3.141592653589793
 #define FADE_NOISE_STATIC() fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))))
@@ -83,12 +85,16 @@ vec3 ptexWood(vec3 wp, inout vec3 n, float scale, float bumpK){
 // Pre-baked procedural rock material (albedo multiplier*0.5 in rgb, height in a; normal xy + cavity in b).
 // Triplanar: returns albedo multiplier, perturbs n.
 uniform sampler2D u_rockB;  // Rock030 (dark, mossy)
-uniform sampler2D u_rockC;  // Rock060 (grey, veined)
-float g_rockVar = 0.0;      // 0 granite (default), 1 dark mossy, 2 grey: picked per rock in the object shader
+uniform sampler2D u_rockC;  // Rock063 (lichen and moss)
+uniform sampler2D u_rockD;  // Rock020 (dark streaked cliff rock, terrain only)
+uniform sampler2DArray u_groundH;  // v1.3 parallax height maps: layers 0-13 the ground photos, 14-17 the four rocks
+uniform float u_pom;        // v1.3: 1 = parallax occlusion on (HW_NOPOM=1 turns it off for A/B)
+float g_pomK = 0.0;         // v1.3: parallax occlusion strength for ptexRock (boulders up close); 0 = off
+float g_rockVar = 0.0;      // 0 granite (default, Rock051), 1 dark (Rock030), 2 mossy (Rock063): picked per rock in the object shader; 3 streaked cliff (terrain)
 float g_barkH = 0.5, g_barkK = 0.0;
 float g_frostSpark = 0.0;
 float g_wetRock = 0.0;   // v1.1.16: waterline wetness (glossy highlight)   // v1.1.16: frost amount on this fragment (for the ice-crystal glints)   // v1.1.12: bark relief (set from the photo in the fragment shader)
-vec4 rockAlb(vec2 uv){ return g_rockVar < 0.5 ? texture(u_ptexA, uv) : g_rockVar < 1.5 ? texture(u_rockB, uv * 0.7) : texture(u_rockC, uv * 0.7); }
+vec4 rockAlb(vec2 uv){ return g_rockVar < 0.5 ? texture(u_ptexA, uv) : g_rockVar < 1.5 ? texture(u_rockB, uv * 0.7) : g_rockVar < 2.5 ? texture(u_rockC, uv * 0.7) : texture(u_rockD, uv * 0.5); }
 // v1.1.12: the dark and grey rocks used the granite's normal map (bumps that didn't match their photos); now their
 // relief comes from their own photo: luminance slope from two neighbouring taps, cavity from how dark the texel is
 vec3 rockNT(vec2 uv, vec3 a){
@@ -97,6 +103,34 @@ vec3 rockNT(vec2 uv, vec3 a){
   float h0 = dot(a, L), hx = dot(rockAlb(uv + vec2(0.0025, 0.0)).rgb, L), hy = dot(rockAlb(uv + vec2(0.0, 0.0025)).rgb, L);
   return vec3(clamp(vec2(h0 - hx, h0 - hy) * 9.0, -1.0, 1.0), clamp(0.35 + h0 * 1.6, 0.0, 1.0));
 }
+float rockHgt(vec2 uv){
+  float s = g_rockVar < 0.5 ? 1.0 : g_rockVar < 2.5 ? 0.7 : 0.5;
+  return textureLod(u_groundH, vec3(uv * s, 14.0 + floor(g_rockVar + 0.5)), 0.0).r;
+}
+// v1.3 parallax occlusion: march the view ray down into the rock's height map (10 steps, then a linear refine) and
+// return the shifted texture coordinate. a = this projection's axis (0 x, 1 y, 2 z), uv as ptexRock builds it.
+vec2 rockPom(vec3 wp, vec3 n, int a, vec2 uv, float scale){
+  vec3 V = normalize(u_camPos - wp);
+  float sgn = n[a] < 0.0 ? -1.0 : 1.0;
+  float vn = V[a] * sgn;
+  if (vn < 0.08) return uv;
+  vec2 vt = a == 0 ? V.zy : a == 1 ? V.xz : V.xy;
+  vec2 dir = -vt / vn * 0.07 * scale * g_pomK;   // 7 cm of relief
+  const int N = 10;
+  float prevD = 0.0, prevH = rockHgt(uv);
+  float lay = 0.0;
+  for (int i = 1; i <= N; i++) {
+    lay = float(i) / float(N);
+    float h = rockHgt(uv + dir * lay);
+    if (lay >= 1.0 - h) {
+      float a0 = (1.0 - prevH) - prevD, a1 = (1.0 - h) - lay;   // depth below the ray before / after the crossing
+      float t = a0 / max(a0 - a1, 1e-4);
+      return uv + dir * mix(prevD, lay, t);
+    }
+    prevD = lay; prevH = h;
+  }
+  return uv + dir;
+}
 vec3 ptexRock(vec3 wp, inout vec3 n, float scale, float bumpK){
   vec3 w = pow(abs(n), vec3(4.0)); w /= (w.x + w.y + w.z);
   w *= step(0.03, w); w /= (w.x + w.y + w.z);  // skip projections that would add under 3%: 2 reads instead of 6 on most faces
@@ -104,6 +138,11 @@ vec3 ptexRock(vec3 wp, inout vec3 n, float scale, float bumpK){
   // cheap anti-tiling: warp the lookup with low-frequency noise (no extra texture fetches)
   vec2 wv = vec2(vnoise(wp.xz * 0.05 + wp.y * 0.03), vnoise(wp.zx * 0.05 - wp.y * 0.03 + 7.0)) * 0.9;
   ux += wv; uy += wv.yx; uz += wv;
+  if (g_pomK > 0.01) {   // the dominant face only: the others carry little weight
+    if (w.y >= w.x && w.y >= w.z) uy = rockPom(wp, n, 1, uy, scale);
+    else if (w.x >= w.z) ux = rockPom(wp, n, 0, ux, scale);
+    else uz = rockPom(wp, n, 2, uz, scale);
+  }
   vec3 alb = vec3(0.0);
   float cav = 0.0;
   vec3 dn = vec3(0.0);
@@ -201,9 +240,9 @@ float envLight(vec3 wp){
 vec3 lambert(vec3 albedo, vec3 n, float shadow){
   // sky light: darker under the canopy (forest interiors read dark against bright clearings), and slightly cool
   // where the sun does not reach, so sunlit patches look warm against blue-ish shade
-  vec3 irr = mix(u_hemiGround.rgb, u_hemiSky.rgb, 0.5 * n.y + 0.5) * mix(0.17, 1.0, g_envVis * g_envVis);   // v0.9.92: deep forest shade much darker (was 0.3, linear): moody, only sun patches lit
+  vec3 irr = mix(u_hemiGround.rgb, u_hemiSky.rgb, 0.5 * n.y + 0.5) * mix(0.12, 1.0, g_envVis * g_envVis);   // v0.9.92: deep forest shade much darker (was 0.3, linear): moody, only sun patches lit
   irr *= mix(vec3(0.66, 0.96, 0.5), vec3(1.0), g_envVis);   // ...and greener the deeper you go (light filtered through more leaves)   // under the canopy the light that reaches you came through leaves: green-tinted (v0.9.85: greener)
-  irr *= mix(vec3(0.94, 1.0, 1.0), vec3(1.0), shadow);       // shade green-grey, not blue (was 0.9, 0.97, 1.1)
+  irr *= mix(mix(vec3(0.86, 0.95, 1.12), vec3(0.94, 1.0, 1.0), u_forestIn), vec3(1.0), shadow);   // v1.2: open-country shade takes the sky's blue (as in a photo); in the woods it stays green-grey
   // v1.1.0: bounce light under the canopy: sun patches and sunlit leaves throw a warm green fill into the shade,
   // mostly onto trunk sides and the undersides of leaves (they face away from the sky light)
   // v1.1.2: only in the forest (u_forestIn), and never more than the sky fill: out in the open g_envVis is not
@@ -215,6 +254,7 @@ vec3 lambert(vec3 albedo, vec3 n, float shadow){
   shadow *= canopyDapple(g_wpos, g_envVis);
 #endif
   vec3 sunC = mix(u_sunCol.rgb, vec3(dot(u_sunCol.rgb, vec3(0.3333))), 0.2);   // v0.9.89: whiter sunlight
+  sunC *= mix(vec3(1.12, 1.0, 0.8), vec3(1.0), smoothstep(0.08, 0.35, u_sunDir.y));   // v1.2: golden low sun on bark and grass
 #if !defined(CAPTURE)
   sunC *= mix(vec3(1.0), vec3(1.25, 1.06, 0.78), g_dapCover);   // v0.9.92: sun patches on the forest floor are warm (light filtered through leaves)
 #endif
@@ -257,13 +297,16 @@ float hazeAmt(vec3 wp, float depth){
   float dy = wp.y - u_camPos.y;
   // open ground keeps at least half the forest haze while you stand at valley / hillside level; from real heights
   // (summit temples, high trails above ~110 m) the clear-air views stay as they were
-  em.r = max(em.r, 0.5 * (1.0 - smoothstep(70.0, 110.0, u_camPos.y)));
+  em.r = max(em.r, 0.2 * (1.0 - smoothstep(70.0, 110.0, u_camPos.y)));   // v1.2: clearer open-country air (was 0.5)
   float dens = 0.0135 * em.r * mix(1.0, 0.55, smoothstep(10.0, 160.0, dy)) * mix(1.6, 1.0, u_daylight);
   // looking down from high ground (summits, the temple): most of the sight line runs through the clear air above the
   // valley haze, so the haze thins with how far the eye is above the point
   dens /= 1.0 + max(-dy - 15.0, 0.0) / 45.0;  // night keeps its haze (moonlit mist) like the evening
   float cap = mix(0.975, 0.82, smoothstep(40.0, 260.0, dy));
-  float haze = min(1.0 - exp(-depth * dens), cap) * smoothstep(1.5, 12.0, depth);
+  // v1.2: the regional haze is local air (the woods and valley you stand in): past ~250 m it builds four times slower and
+  // the long-distance part is left to farAir(), so far country stays visible as blue layers instead of a haze wall
+  float hd = min(depth, 250.0) + max(depth - 250.0, 0.0) * 0.25;
+  float haze = min(1.0 - exp(-hd * dens), cap * mix(1.0, 0.45, smoothstep(250.0, 900.0, depth))) * smoothstep(1.5, 12.0, depth);
   // ground mist: a low layer hugging marshes, river banks and lake shores, heaviest at dawn, dusk and night
   vec4 ew = envAt(wp.xz);
   float m = max(ew.g, em.g * 0.7);
@@ -274,8 +317,9 @@ float hazeAmt(vec3 wp, float depth){
     float mist = m * exp(-above / 2.4) * drift * (1.0 - exp(-depth * 0.05)) * mix(0.5, 0.95, max(tw, u_rain));
     haze = 1.0 - (1.0 - haze) * (1.0 - mist);
   }
-  {  // v1.1.0: valley fog pools in the low ground at dawn and dusk (and in rain): you look down onto a layer of it
-    float tw2 = 1.0 - smoothstep(0.35, 0.85, u_daylight);
+  float tw2 = 1.0 - smoothstep(0.35, 0.85, u_daylight);
+  if (max(tw2, u_rain) > 0.0) {  // v1.1.0: valley fog pools in the low ground at dawn and dusk (and in rain): you look down onto a layer of it
+    // (v1.2 perf: skipped entirely in dry daylight, where it is exactly zero; saves a noise fetch per pixel)
     float pool = exp(-max(wp.y - 14.0, 0.0) / 9.0) * (0.75 + 0.25 * vnoise(wp.xz * 0.012 + u_windDir * (u_clock * 0.01)));
     float vf = pool * max(tw2, 0.6 * u_rain) * 0.45 * (1.0 - exp(-depth * 0.012)) * smoothstep(20.0, 80.0, depth);
     haze = 1.0 - (1.0 - haze) * (1.0 - vf);
@@ -304,9 +348,12 @@ vec3 fogTint(vec3 wp){
   k *= 1.0 - 0.6 * u_forestIn;   // v0.9.94: inside the woods the canopy blocks most of the sun: no white glow filling the haze
   vec3 warm = min(u_fogCol.rgb * vec3(1.3, 1.16, 0.9) + vec3(0.06, 0.04, 0.0) + u_sunCol.rgb * 0.03, vec3(0.82));   // capped below white
   // far layers go cooler and bluer: depth between mountain ridges
-  float far = smoothstep(50.0, 650.0, distance(wp, u_camPos)) * smoothstep(0.08, 0.4, u_daylight);
-  vec3 base = mix(u_fogCol.rgb, u_fogCol.rgb * vec3(0.66, 0.86, 1.25) + vec3(0.0, 0.02, 0.07), far);
-  base = mix(base, min(base * 1.12 + vec3(0.025), vec3(1.0)), u_daylight);  // daylight haze is luminous, not grey
+  float far = smoothstep(40.0, 420.0, distance(wp, u_camPos)) * smoothstep(0.08, 0.4, u_daylight);
+  // v1.2: far air is the blue of the sky near the horizon, a mid tone: ridges stack up in bluer, paler layers
+  // instead of dissolving into a bright cyan-white glow
+  vec3 farC = mix(u_fogCol.rgb * vec3(0.6, 0.8, 1.08), vec3(0.45, 0.58, 0.76), 0.5);
+  vec3 base = mix(u_fogCol.rgb, farC, far);
+  base = mix(base, min(base * 1.12 + vec3(0.025), vec3(1.0)), u_daylight * (1.0 - far));  // near daylight haze is luminous, not grey
   base = mix(base, vec3(dot(base, vec3(0.3, 0.59, 0.11))) * vec3(1.07, 1.05, 0.98) + vec3(0.03), 0.16 * u_daylight * (1.0 - far));  // near haze is soft sunlit white, distant layers stay blue
   base = mix(base, base * vec3(0.78, 0.95, 0.74) + vec3(0.0, 0.012, 0.0), u_forestIn * 0.7 * (1.0 - far));   // v0.9.88: haze between the trees is green-grey
   return mix(base, warm, k);
@@ -319,25 +366,35 @@ float valleyMist(vec3 wp, float depth){
   float view = smoothstep(18.0, 60.0, u_camPos.y - wp.y + 10.0);
   return tw * low * view * smoothstep(50.0, 320.0, depth) * 0.7;
 }
+// v1.2 aerial perspective: air thins with height (scale height 280 m), so a ray's haze is its length times the mean
+// air density along it. Distant ridges fade evenly from foot to summit (no glowing band with crisp peaks floating on it)
+float farAir(vec3 wp, float depth){
+  const float H = 280.0;
+  float y0 = max(u_camPos.y, 0.0), y1 = max(wp.y, 0.0), dy = y1 - y0;
+  float rho = abs(dy) > 2.0 ? (exp(-y0 / H) - exp(-y1 / H)) * H / dy : exp(-y0 / H);
+  return (1.0 - exp(-depth * 0.00062 * max(rho, 0.0))) * smoothstep(120.0, 420.0, depth) * 0.9;
+}
 float fogGround(vec3 wp, float depth){
   float r = smoothstep(3.0, 45.0, abs(wp.y - u_camPos.y));
   float alt = clamp(u_camPos.y / 50.0, 0.0, 5.0);
   float nf = smoothstep(u_fogNear * (1.0 + alt), u_fogFar * (1.0 + alt * 1.5), depth) * mix(0.55, 0.22, r);
-  float layer = smoothstep(140.0, 950.0, depth) * (1.0 - smoothstep(25.0, 170.0, wp.y)) * 0.36;  // haze pooled low between ridges
+  float layer = smoothstep(140.0, 950.0, depth) * (1.0 - smoothstep(25.0, 170.0, wp.y)) * 0.2;  // haze pooled low between ridges
   float vf = 0.0;
   if (u_volFog > 0.5) {
     // volumetric fog: drifting banks lying low over the ground around you, thicker at dawn, dusk and in rain.
     // Lit by fogTint (sun glow toward the sun) and the fire / lantern halos, so light visibly fills it
     float feet = u_camPos.y - 1.7;
     float low = 1.0 - smoothstep(-6.0, 9.0, wp.y - feet);
+    if (low > 0.0) {   // v1.2 perf: the two noise fetches only where the bank can show (it is zero above it)
     vec2 dq = wp.xz * 0.035 + u_windDir * u_clock * 0.25;
     float bank = smoothstep(0.3, 0.75, vnoise(dq) * 0.65 + vnoise(dq * 2.7 + 5.1) * 0.35);
     float tod = mix(0.45, 1.0, 1.0 - smoothstep(0.35, 0.8, u_daylight)) + u_rain * 0.6;
     vf = low * bank * tod * smoothstep(3.0, 70.0, depth) * 0.42;
+    }
   }
   // v0.9.88: in the woods, a soft haze hangs between the trunks: near trees crisp, the ones behind them fade into depth
   float fh = u_forestIn * u_daylight * smoothstep(6.0, 70.0, depth) * 0.38;
-  return max(max(max(max(max(max(nf, smoothstep(180.0, 2300.0, depth) * 0.84), valleyMist(wp, depth)), layer), hazeAmt(wp, depth)), vf), fh);
+  return max(max(max(max(max(max(nf, farAir(wp, depth)), valleyMist(wp, depth)), layer), hazeAmt(wp, depth)), vf), fh);
 }
 uniform sampler2DShadow u_shadowMap;
 uniform sampler2DShadow u_shadowPrev;
@@ -384,7 +441,8 @@ float shadowAt(vec3 wp, vec3 n){ return shadowAtK(wp, n, false); }
 // drifting cloud shadows: applied only to the ground and far forest (one noise tap), not per leaf or grass blade
 float cloudShade(vec3 wp){
   vec2 cq = wp.xz * 0.0035 + u_windDir * (u_windT * 0.012);
-  return 1.0 - 0.42 * smoothstep(0.55, 0.75, vnoise(cq)) * smoothstep(0.2, 0.5, u_daylight);
+  cq = wp.xz * 0.0022 + u_windDir * (u_windT * 0.012);   // v1.2: bigger, deeper cloud shadows sweeping the valley
+  return 1.0 - 0.55 * smoothstep(0.52, 0.72, vnoise(cq)) * smoothstep(0.2, 0.5, u_daylight);
 }
 )";
 
@@ -453,32 +511,32 @@ vec3 windAt(vec3 p, mat4 M, float T_){
   float stLean = stK * (0.9 + 0.6 * gw + 0.35 * sin(T_ * 0.85 + sWo.x * 0.05 + sWo.y * 0.04));
 #if defined(K_GRASS)
   { float b = min(p.y * p.y * 4.0, 1.4);
-    p += sWd * ((0.25 + sSw) * 0.32 * sGust * b) + vec3(sin(T_ * 3.1 + sWo.x * 0.8 + a_pos.x * 9.0), 0.0, cos(T_ * 2.7 + sWo.y * 0.8)) * 0.07 * sGust * b; }
+    p += sWd * ((0.25 + sSw) * 0.32 * sGust * b) + vec3(sin(T_ * 2.2 + sWo.x * 0.8 + a_pos.x * 4.0), 0.0, cos(T_ * 1.9 + sWo.y * 0.8)) * 0.04 * sGust * b; }   // v1.3.4: calmer flutter
 #elif defined(K_PLANT)
   { float h = clamp(p.y, 0.0, 2.5); float b = h * h * 0.18;
-    p += sWd * ((0.2 + sSw) * 0.45 * sGust * b) + vec3(sin(T_ * 2.9 + a_pos.x * 3.0 + sWo.x), 0.0, cos(T_ * 2.5 + a_pos.z * 3.0 + sWo.y)) * 0.07 * sGust * h; }
+    p += sWd * ((0.2 + sSw) * 0.45 * sGust * b) + vec3(sin(T_ * 1.8 + a_pos.x * 1.2 + sWo.x), 0.0, cos(T_ * 1.6 + a_pos.z * 1.2 + sWo.y)) * 0.035 * sGust * h; }
 #elif defined(K_FLOWER)
-  { float h = clamp(p.y, 0.0, 1.5); p += sWd * ((0.2 + sSw) * 0.3 * sGust * h * h) + vec3(sin(T_ * 3.3 + sWo.x * 2.0), 0.0, cos(T_ * 2.9 + sWo.y * 2.0)) * 0.04 * sGust * h; }
+  { float h = clamp(p.y, 0.0, 1.5); p += sWd * ((0.2 + sSw) * 0.3 * sGust * h * h) + vec3(sin(T_ * 2.3 + sWo.x * 2.0), 0.0, cos(T_ * 2.0 + sWo.y * 2.0)) * 0.025 * sGust * h; }
 #elif defined(K_BARK)
   { float h = max(p.y, 0.0) / 12.0; p += sWd * ((0.2 + sSw) * 1.1 * sGust * h * h + stLean * 1.4 * h * h); }
 #elif defined(K_LEAF)
   { float h = max(p.y, 0.0) / 12.0;
 #ifdef VF_GLB
     // the free end of each leaf cluster flutters on its own (tip = top of the card)
-    { float tip = clamp(1.0 - a_uv.y, 0.0, 1.0); float ph = T_ * 6.3 + dot(a_pos, vec3(3.1, 2.3, 2.7)) + sWo.x;
-      p += vec3(sin(ph), 0.6 * sin(ph * 1.3 + 1.1), cos(ph * 0.9 + 0.7)) * 0.09 * (0.35 + sGust) * tip * tip; }
+    { float tip = clamp(1.0 - a_uv.y, 0.0, 1.0); float ph = T_ * 4.2 + dot(a_pos, vec3(1.6, 1.2, 1.4)) + sWo.x;
+      p += vec3(sin(ph), 0.6 * sin(ph * 1.3 + 1.1), cos(ph * 0.9 + 0.7)) * 0.05 * (0.35 + sGust) * tip * tip; }
 #endif
     p += sWd * ((0.2 + sSw) * 1.1 * sGust * h * h + stLean * 1.4 * h * h)
-      + vec3(sin(T_ * 4.3 + a_pos.x * 1.7 + sWo.x), sin(T_ * 5.1 + a_pos.y * 2.3) * 0.5, cos(T_ * 3.9 + a_pos.z * 1.9 + sWo.y)) * 0.11 * sGust * clamp(h * 1.5, 0.3, 1.5); }
+      + vec3(sin(T_ * 2.9 + a_pos.x * 0.9 + sWo.x), sin(T_ * 3.4 + a_pos.y * 1.2) * 0.5, cos(T_ * 2.6 + a_pos.z * 1.0 + sWo.y)) * 0.06 * sGust * clamp(h * 1.5, 0.3, 1.5); }
 #elif defined(K_PINE)
   { float h = max(p.y, 0.0) / 12.0; p += sWd * ((0.2 + sSw) * 0.9 * sGust * h * h + stLean * 1.4 * h * h)
-      + vec3(sin(T_ * 3.7 + a_pos.y * 2.0 + sWo.x), 0.0, cos(T_ * 3.3 + a_pos.y * 1.7 + sWo.y)) * 0.06 * sGust * clamp(h * 1.5, 0.0, 1.2); }
+      + vec3(sin(T_ * 2.5 + a_pos.y * 1.0 + sWo.x), 0.0, cos(T_ * 2.2 + a_pos.y * 0.9 + sWo.y)) * 0.04 * sGust * clamp(h * 1.5, 0.0, 1.2); }
 #elif defined(K_BUILD)
   { float wv = a_col.a < 0.999 ? a_col.a * (255.0 / 254.0) : 0.0;
     if (wv > 0.001) {
-      float ph = T_ * 7.0 + a_pos.x * 2.6 + a_pos.z * 2.6 + a_pos.y * 1.5 + sWo.x * 0.3;
+      float ph = T_ * 3.6 + a_pos.x * 1.2 + a_pos.z * 1.2 + a_pos.y * 0.8 + sWo.x * 0.3;
       vec3 fl = vec3(sin(ph), 0.35 * sin(ph * 0.8 + 1.7), cos(ph * 1.1 + 0.6));
-      p += wv * (0.4 + sGust) * (sWd * 0.5 + fl * 0.32);
+      p += wv * (0.4 + sGust) * (sWd * 0.45 + fl * 0.16);
     } }
 #endif
   return p;
@@ -557,7 +615,10 @@ v_ao = 1.0;
   v_fade = u_fade.y > 0.0 ? 1.0 - smoothstep(mix(u_fade.x, u_fade.y, 0.5), u_fade.y, distance(sO.xz, u_camPos.xz)) : 1.0;
   v_fadeIn = u_fadeIn.y > 0.0 ? smoothstep(u_fadeIn.x, mix(u_fadeIn.x, u_fadeIn.y, 0.5), distance(sO.xz, u_camPos.xz)) : 1.0;
 #if defined(INST_LITE)
-  if (u_packed > 0.5) v_fade *= 1.0 - floor(a_i1 / 6.2831853) / 15.0;
+  // v1.3.2: undergrowth thinned out with distance now shrinks into the ground instead of dissolving: the dissolve
+  // took out random bits of each plant, so a plant parked in the thinning band (always some, at lower detail) lost
+  // its stems and showed as dark leaf clusters floating above the grass
+  if (u_packed > 0.5) { float pf = 1.0 - floor(a_i1 / 6.2831853) / 15.0; p *= pf * pf * (3.0 - 2.0 * pf); }
 #endif
 #ifdef WIND
   vec3 pW0 = p;
@@ -672,7 +733,10 @@ vec3 seasonColor(vec3 sc, vec3 wp, float ny, float seed){
   sc = mix(sc, sc * vec3(1.03, 0.98, 0.86), lAut * 0.35);
   sc = mix(sc, sc * vec3(0.9, 1.2, 0.85), lSpr);
   sc = mix(sc, sc * vec3(1.15, 1.05, 0.7), u_dry * 0.4);
-  sc = mix(sc, SNOWC, u_snow * SNOWK * (0.55 + 0.45 * smoothstep(0.0, 0.6, ny)));
+  // v1.3.11: snow sits in patches on the tops of plants: leaves stay green underneath (was 55-100% white: whole
+  // ferns and nettles turned into white paper cut-outs)
+  sc = mix(sc, sc * vec3(0.8, 0.85, 0.9), u_snow * 0.4);
+  sc = mix(sc, SNOWC, u_snow * SNOWK * (0.04 + 0.25 * smoothstep(0.75, 0.98, ny) * (0.5 + 0.5 * fract(seed * 7.31))));
 #elif defined(K_GRASS)
   float sL = clamp(dot(sc, vec3(0.3, 0.59, 0.11)) * 3.0, 0.45, 1.2);
   sc = mix(sc, sc * vec3(1.03, 0.98, 0.86), lAut * 0.3);   // v1.1.10: grass stays green in autumn
@@ -880,8 +944,9 @@ void main(){
     base.rgb = mix(base.rgb, vec3(0.3, 0.28, 0.25), 0.7);
     vec3 nr = n;
     g_rockVar = floor(fract(v_seed * 7.31 + 0.13) * 2.999);  // each rock gets one of the three photo surfaces
+    g_pomK = u_pom * step(0.5, u_fxQ) * (1.0 - (u_fxQ > 1.5 ? smoothstep(5.0, 9.0, v_depth) : smoothstep(2.5, 4.5, v_depth)));   // v1.3: parallax relief on boulders within ~9 m
     vec3 alb = rd > 0.001 ? ptexRock(v_wpos, nr, 0.33, 1.1) : vec3(1.0);
-    g_rockVar = 0.0;
+    g_rockVar = 0.0; g_pomK = 0.0;
     base.rgb *= mix(vec3(1.0), alb, rd);
     n = normalize(mix(n, nr, rd));
     base.rgb *= 1.0 - 0.25 * smoothstep(0.7, 0.85, vnoise(v_wpos.xz * 7.0 + v_wpos.y * 5.0)) * rd;   // pits and dark flecks
@@ -935,6 +1000,13 @@ void main(){
   }
 #endif
 #if defined(CUTOUT) && !defined(CAPTURE)
+  // v1.3.2: a leaf card is seen from both sides whatever its material says: turn the normal toward the viewer (some
+  // plant models, e.g. the pepper plant, are not marked double-sided, so the leaves seen from behind had their normal
+  // pointing away from the eye and the light and rendered black)
+  // (undergrowth only: tree leaves seen from below must keep their upward normals, flipped they turned the canopy black)
+#if defined(K_PLANT) || defined(K_FLOWER) || defined(K_GRASS)
+  if (dot(n, u_camPos - v_wpos) < 0.0) n = -n;
+#endif
   float leafFar = smoothstep(8.0, 28.0, v_depth);
   float edgeOn = 1.0 - smoothstep(0.05, 0.45, abs(dot(n, normalize(u_camPos - v_wpos))));
   n = normalize(mix(n, vec3(0.0, 1.0, 0.0), max(0.75 * leafFar, 0.85 * edgeOn)));
@@ -1019,10 +1091,15 @@ void main(){
 #if defined(CUTOUT) && !defined(CAPTURE)
   {
     // translucency: leaves glow when the sun shines through them toward the viewer
-    lit += sc * vec3(1.05, 1.15, 0.6) * u_sunCol.rgb * v_thru * mix(0.25, 0.75, sh) * 0.55;
+    // v1.3: per-texel translucency: thin coloured leaf flesh passes light, twigs, stems and dark veins on the card
+    // do not (like a leaf translucency map, derived from the leaf photo itself)
+    float tmx = max(sc.r, max(sc.g, sc.b));
+    float tK = smoothstep(0.28, 0.55, (tmx - min(sc.r, min(sc.g, sc.b))) / max(tmx, 1e-3)) * smoothstep(0.008, 0.04, tmx);
+    vec3 thruA = sc * mix(0.3, 1.3, tK);
+    lit += thruA * vec3(1.05, 1.15, 0.6) * u_sunCol.rgb * v_thru * mix(0.25, 0.75, sh) * 0.55;
     // v1.1.0: a broad glow too: any leaf between you and the sun lets yellow-green light through, not just near the disc
     { vec3 Vt = normalize(v_wpos - u_camPos); float bt = max(dot(Vt, u_sunDir.xyz), 0.0);
-      lit += sc * vec3(0.95, 1.2, 0.45) * u_sunCol.rgb * (bt * bt * 0.32) * mix(0.35, 1.0, sh) * smoothstep(-0.02, 0.2, u_sunDir.y); }
+      lit += thruA * vec3(0.95, 1.2, 0.45) * u_sunCol.rgb * (bt * bt * 0.45) * mix(0.35, 1.0, sh) * smoothstep(-0.02, 0.2, u_sunDir.y); }
     // v1.1.10: waxy leaf shine: a soft sun highlight on leaves turned to catch it, stronger on wet leaves
     { vec3 Vw = normalize(u_camPos - v_wpos);
       float sp = pow(max(dot(reflect(-u_sunDir.xyz, n), Vw), 0.0), 14.0);

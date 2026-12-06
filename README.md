@@ -105,3 +105,8 @@ The game autosaves to `%APPDATA%\HimalayanWilds\save.json` on Windows and `~/.lo
 ## Tree textures
 - Oak bark (assets/textures/bark_ez.jpg) from "Realistic Trees Collection" (https://skfb.ly/pDzJR) by Jungle Jim, CC BY 4.0 (http://creativecommons.org/licenses/by/4.0/). Changes: resized. The tree leaf sprays (spray_oak.png, spray_maple.png, spray_ash.png) are now drawn procedurally for this game.
 - Tall Shrub 01-10.glb: ten hand-designed shrubs (vase, spreading, columnar, broad fan, leaning, thicket, layered, weeping, leggy, dome) with a procedurally drawn leaf-spray texture (made for this game).
+
+## Ground and rock textures (v1.3.0)
+- Ground, snow, gravel, litter and rock photos from ambientCG (https://ambientcg.com), CC0 1.0. Which file comes from which material: assets/textures/licenses/ambientcg_sources.txt
+- v1.3.1 parallax height maps (assets/textures/height): ambientCG Displacement maps, plus maps derived from the older ground photos (tools/make_heights.py). Reeds texture painted by tools/make_reeds.py.
+- v1.3.2 festival music (assets/sounds/ambient/festival.flac) synthesised by tools/make_festival.py: modelled dhol, nagara, manjira, shehnai pair and narsingha.

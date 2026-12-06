@@ -149,7 +149,7 @@ void main(){
   if (u_lake > 0.5) {
     // glacial tarns: clear turquoise over pale silt in the shallows, deep teal-blue in the middle, with a sunlit
     // caustic shimmer on the shallow bed
-    vec3 lsh = vec3(0.22, 0.42, 0.40), lmid = vec3(0.06, 0.26, 0.30), ldeep = vec3(0.015, 0.09, 0.13);
+    vec3 lsh = vec3(0.22, 0.42, 0.40), lmid = vec3(0.03, 0.3, 0.36), ldeep = vec3(0.01, 0.13, 0.2);   // v1.2: glacial turquoise (rock flour in the water), deep blue-teal in the middle
     vec3 lc = mix(lsh, lmid, smoothstep(0.05, 0.45, depth));
     lc = mix(lc, ldeep, smoothstep(0.45, 1.2, depth));
     float caus = pow(abs(sin(vnoise(v_wpos.xz * 1.3 + t * 0.15) * 9.0)), 6.0) * (1.0 - smoothstep(0.1, 0.5, depth));
@@ -169,7 +169,7 @@ void main(){
   sky = mix(sky, land, shore * 0.85 * (1.0 - u_lake * 0.3));
   // calm water is a dark mirror: reflection dominates, especially at a glance across it
   float calm = 1.0 - clamp(rapid * 2.0, 0.0, 1.0);
-  col = mix(col, sky, clamp(max(fres, 0.25 * calm), 0.0, 0.93));
+  col = mix(col, sky, clamp(max(fres, (0.25 + 0.1 * u_lake) * calm), 0.0, 0.93));   // v1.2: open lakes mirror a little more sky
   col += vec3(0.85, 0.95, 1.0) * smoothstep(0.62, 0.9, n1 * 0.55 + n2 * 0.45) * rapid * 0.3;  // white ripples only in rapids
   float bank = 1.0 - smoothstep(0.02, 0.18, depth);
   float foamLines = smoothstep(0.55, 0.8, vnoise(vec2(fp.x * 1.3, fp.y * 6.0 + n1 * 2.0)));

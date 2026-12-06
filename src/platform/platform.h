@@ -38,6 +38,7 @@ struct Settings {
   bool fullMap = false;
   int fpsLimit = 60;
   int menuFps = 30;
+  int surfaceFx = 2;         // v1.3.5: surface detail. 0 low (no parallax relief), 1 medium (relief only within ~5 m), 2 high (~10 m)
   int leafPrepass = 2;       // leaf depth pre-pass: 0 off, 1 on, 2 auto (timed on this GPU, the faster wins)
   bool eco = false;  // Eco: automatic quality keeps the GPU at most ~half busy (cooler, quieter laptop)
   bool temporalUpscale = false;  // off by default: sharper; the player found it soft  // render low-res with sub-pixel jitter and rebuild detail from previous frames

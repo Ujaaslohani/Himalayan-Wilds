@@ -99,6 +99,8 @@ void scrollStaticShadow(int dx, int dy, float dz);
 void bindShadow();
 void drawFullscreen();
 // pre-baked tileable fbm (r = 4 octaves, g = 3 octaves; 32 noise units per repeat): one read instead of 3-4
+GLuint rockDTexture();          // v1.3 Rock020 streaked cliff photo (unit 41)
+GLuint groundHeightTexture();   // v1.3 parallax height maps, ground layers then rocks (unit 40)
 GLuint fbmTexture();
 bool sphereVisible(const Vec3& c, float r);
 // temporal upscaling: object shaders with wind also write per-pixel motion (set around the world pass)

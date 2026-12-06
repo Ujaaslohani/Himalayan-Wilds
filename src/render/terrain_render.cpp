@@ -1,3 +1,4 @@
+// terrain_render.cpp (folder: src/render)
 #include "../world/forest.h"
 #include <cstring>
 #include "terrain_render.h"
@@ -375,7 +376,10 @@ vec3 grassRatio(vec2 xz, float y, float wet){
 }
 // ground material (colour, bumped normal, trail weight) for one point: shared by the live terrain shader and
 // the near-ground cache bake (CACHE_BAKE: full detail regardless of camera distance)
+float g_hgt = 0.85;   // v1.3: blended surface height of the ground material (1 = top), stored in the cache for parallax
+float gH(vec2 uv, float layer){ return texture(u_groundH, vec3(uv, layer)).r; }
 void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3 nb, out float road){
+  g_hgt = 0.85;
   vec4 b = texture(u_bake, cell / (u_grid.z - 1.0));
   sc = b.rgb * b.rgb;
   road = b.a;
@@ -400,6 +404,27 @@ void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3
       nb = normalize(nb + vec3(-g.x, 0.0, -g.y) * 0.35 * snowy);
     }
   }
+  if (u_snow > 0.01 && fd < 40.0) {
+    // v1.3: photographed snow up close: wind crust and sculpted hollows (Snow010A) on the drifts, and broken
+    // snow with grass and earth poking through (Snow015) where the cover thins
+    float lum = dot(sc, vec3(0.3, 0.59, 0.11));
+    float sat = max(sc.r, max(sc.g, sc.b)) - min(sc.r, min(sc.g, sc.b));
+    float snowy = smoothstep(0.3, 0.55, lum) * (1.0 - smoothstep(0.07, 0.17, sat));
+    float fadeS = 1.0 - smoothstep(28.0, 40.0, fd);
+    vec2 su = wp.xz * 0.33;
+    if (snowy > 0.01) {
+      float t = dot(texture(u_ground, vec3(su, 12.0)).rgb, vec3(0.3, 0.59, 0.11)) / 0.83;  // its mean, linear
+      sc *= mix(1.0, clamp(mix(1.0, t, 1.6), 0.6, 1.25), snowy * fadeS);
+      g_hgt = mix(g_hgt, gH(su, 12.0), snowy * fadeS);
+    }
+    float thin = smoothstep(0.08, 0.35, snowy) * (1.0 - smoothstep(0.65, 0.95, snowy));
+    if (thin > 0.01) {
+      vec3 tp = texture(u_ground, vec3(wp.xz * 0.4, 13.0)).rgb;
+      tp = mix(vec3(dot(tp, vec3(0.3, 0.59, 0.11))), tp, 0.55) * 1.05;  // winter-dull the grass in the photo
+      sc = mix(sc, tp, thin * 0.75 * fadeS);
+      g_hgt = mix(g_hgt, gH(wp.xz * 0.4, 13.0), thin * 0.75 * fadeS);
+    }
+  }
   if (fd < 40.0) {
     // photographed ground up close (Poly Haven CC0): each material goes where the baked maps say it belongs.
     // Only layers with weight are sampled, so most pixels read one or two textures.
@@ -417,6 +442,11 @@ void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3
     float wMud = smoothstep(0.35, 0.7, wet) * (1.0 - road) * (1.0 - wForest * 0.5) * dryG;
     float wDirt = smoothstep(0.6, 0.74, dm.a) * (1.0 - road) * (1.0 - wForest) * dryG;
     float wScree = smoothstep(0.93, 0.78, n.y) * (1.0 - road) * mix(0.5, 1.0, smoothstep(40.0, 110.0, wp.y)) * dryG;
+    // v1.3: stony shore: a band of wet grey gravel along every lake and river edge, and pale granite slabs breaking
+    // through the grass on open slopes (RDR2-style mountain meadow)
+    float wShore = wv.g > 0.3 ? smoothstep(1.4, 0.25, wp.y - wv.r) * (1.0 - smoothstep(0.02, 0.12, wv.r - wp.y)) * (1.0 - road) : 0.0;
+    float wSlab = smoothstep(0.6, 0.72, vnoise(wp.xz * 0.045 + 11.0) * 0.75 + vnoise(wp.xz * 0.19) * 0.25) * smoothstep(0.985, 0.9, n.y)
+                * smoothstep(25.0, 70.0, wp.y) * (1.0 - road) * (1.0 - wForest) * dryG * (1.0 - wShore);
     // around every boulder the ground turns to grit, flakes and small stones broken off it, so rock and soil
     // grade into each other instead of a boulder sitting on a lawn
     float rm = texture(u_rockMask, envUV(wp.xz)).r;
@@ -430,14 +460,25 @@ void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3
         float k = smoothstep(0.35, 0.65, vnoise(wp.xz * 0.21));  // patches of fresh litter among the older floor
         vec3 f = mix(texture(u_ground, vec3(uv, 0.0)).rgb, texture(u_ground, vec3(wp.xz * 0.6, 5.0)).rgb, k) * 1.0;
         sc = mix(sc, f * macro, wForest * 0.85 * fadeG);
+        g_hgt = mix(g_hgt, mix(gH(uv, 0.0), gH(wp.xz * 0.6, 5.0), k), wForest * 0.85 * fadeG);
       }
-      if (wMud > 0.01) sc = mix(sc, texture(u_ground, vec3(uv, 1.0)).rgb * macro, wMud * 0.8 * fadeG);
-      if (wTrail > 0.01) sc = mix(sc, texture(u_ground, vec3(uv, 2.0)).rgb * macro, wTrail * 0.75 * fadeG);
-      if (wDirt > 0.01) sc = mix(sc, texture(u_ground, vec3(uv, 3.0)).rgb * macro, wDirt * 0.8 * fadeG);
-      if (wScree > 0.01) sc = mix(sc, texture(u_ground, vec3(uv * 0.8, 4.0)).rgb * macro, wScree * 0.8 * fadeG);
-      if (uw > 0.01) sc = mix(sc, texture(u_ground, vec3(uv * 0.7, 6.0)).rgb * macro * 0.8, uw * (wv.g > 0.8 ? 0.85 : 0.5) * fadeG);  // moss on lake beds, lighter in rivers
-      float rest = (1.0 - max(max(max(wForest, wMud), max(wTrail, wDirt)), max(wScree, uw))) * green0;
+      if (wMud > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv, 1.0)).rgb * macro, wMud * 0.8 * fadeG); g_hgt = mix(g_hgt, gH(uv, 1.0), wMud * 0.8 * fadeG); }
+      if (wTrail > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv, 2.0)).rgb * macro, wTrail * 0.75 * fadeG); g_hgt = mix(g_hgt, gH(uv, 2.0), wTrail * 0.75 * fadeG); }
+      if (wDirt > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv, 3.0)).rgb * macro, wDirt * 0.8 * fadeG); g_hgt = mix(g_hgt, gH(uv, 3.0), wDirt * 0.8 * fadeG); }
+      if (wScree > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv * 0.8, 4.0)).rgb * macro, wScree * 0.8 * fadeG); g_hgt = mix(g_hgt, gH(uv * 0.8, 4.0), wScree * 0.8 * fadeG); }
+      if (wSlab > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv * 0.6, 11.0)).rgb * macro, wSlab * 0.85 * fadeG); g_hgt = mix(g_hgt, gH(uv * 0.6, 11.0), wSlab * 0.85 * fadeG); }
+      if (wShore > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv, 10.0)).rgb * macro * mix(1.0, 0.7, smoothstep(0.5, 0.0, wp.y - wv.r)), wShore * 0.85 * fadeG); g_hgt = mix(g_hgt, gH(uv, 10.0), wShore * 0.85 * fadeG); }
+      if (uw > 0.01) {
+        // stony beds: clean gravel in rivers, gravel with patches of moss in lakes
+        vec3 bed = texture(u_ground, vec3(uv * 0.8, 10.0)).rgb;
+        if (wv.g > 0.8) bed = mix(bed, texture(u_ground, vec3(uv * 0.7, 6.0)).rgb, smoothstep(0.45, 0.7, vnoise(wp.xz * 0.15)) * 0.8);
+        sc = mix(sc, bed * macro * 0.85, uw * 0.85 * fadeG);
+        g_hgt = mix(g_hgt, gH(uv * 0.8, 10.0), uw * 0.85 * fadeG);
+      }
+      float rest = (1.0 - max(max(max(wForest, wMud), max(wTrail, wDirt)), max(max(wScree, uw), max(wSlab, wShore)))) * green0;
       if (rest > 0.01) sc *= mix(vec3(1.0), grassRatio(wp.xz, wp.y, wet), rest * 0.9 * (1.0 - u_snow));  // all the way to the far ground (same texture there)
+      if (rest > 0.01) sc *= mix(vec3(1.0), vec3(0.8, 0.82, 0.8), rest * (1.0 - u_snow));   // v1.3.10: grassy ground as dark as the 3D photo grass on it: clumps grow out of the ground instead of sitting on a lighter lawn
+      if (rest > 0.01) g_hgt = mix(g_hgt, gH(uv * 0.7, 7.0), rest * 0.6 * fadeG);   // soil and root tufts between the blades
     }
   }
   if (fd < 30.0) {
@@ -455,8 +496,20 @@ void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3
   float steepN = (1.0 - smoothstep(0.4, 0.82, n.y)) * (1.0 - smoothstep(20.0, 32.0, fd)) * mix(0.35, 1.0, max(smoothstep(70.0, 125.0, wp.y), 1.0 - smoothstep(0.4, 0.62, n.y)));
   if (steepN > 0.01) {
     vec3 nr = nb;
-    vec3 alb = ptexRock(wp, nr, 0.16, 1.0);
+    // v1.3: pale lichen-flecked granite (Rock051) with darker water-streaked faces (Rock020) on the big cliffs;
+    // both are sampled only across the blend band between them
+    float kD = smoothstep(0.52, 0.66, vnoise(wp.xz * 0.012 + vec2(wp.y * 0.004, 0.0)) * 0.8 + vnoise(wp.xz * 0.05) * 0.2) * smoothstep(40.0, 90.0, wp.y);
+    vec3 alb;
+    if (kD < 0.02) alb = ptexRock(wp, nr, 0.16, 1.0);
+    else if (kD > 0.98) { g_rockVar = 3.0; alb = ptexRock(wp, nr, 0.16, 1.0); g_rockVar = 0.0; }
+    else {
+      vec3 n2 = nr;
+      alb = ptexRock(wp, nr, 0.16, 1.0);
+      g_rockVar = 3.0; vec3 a2 = ptexRock(wp, n2, 0.16, 1.0); g_rockVar = 0.0;
+      alb = mix(alb, a2, kD); nr = normalize(mix(nr, n2, kD));
+    }
     sc *= mix(vec3(1.0), alb, steepN);
+    g_hgt = mix(g_hgt, clamp(dot(alb, vec3(0.3, 0.59, 0.11)) * 0.9, 0.0, 1.0), steepN);   // rock faces: light ridges stand out
     nb = normalize(mix(nb, nr, steepN));
   }
 }
@@ -486,7 +539,7 @@ void main(){
   vec3 sc, nb; float road;
   terrainMaterial(vec3(w.x, h, w.y), n, g, 0.0, sc, nb, road);
   fragColor = vec4(sqrt(max(sc, vec3(0.0))), road);
-  fragNrm = vec4(nb * 0.5 + 0.5, 1.0);
+  fragNrm = vec4(nb * 0.5 + 0.5, g_hgt);
 #endif
 }
 #else
@@ -514,11 +567,53 @@ void main(){
       vec3 rl = k2 < 0.999 ? grassRatio(q, v_wpos.y, envAt(q).g) : vec3(1.0);
       c *= mix(vec3(1.0), mix(rl, rc, k2), amp);
     }
+    c *= mix(vec3(1.0), vec3(0.8, 0.82, 0.8), green * (1.0 - u_snow));   // v1.3.10: same darkening as the near ground (matches the grass)
     c *= mix(vec3(1.0), vec3(1.07, 1.11, 0.97), green * (1.0 - u_snow) * smoothstep(40.0, 60.0, fd));   // lit grass tops, not the soil between: no visible edge where the 3D grass ends
     fragColor = vec4(c, 1.0);
     return;
   }
   vec3 n = normalize(v_nrm);
+  // v1.3 parallax occlusion mapping: the near cache carries the blended height of the ground photos (stones, gravel,
+  // clods, snow crust). March the view ray down into it, then read the whole material at the point the ray really hits,
+  // so pebbles stand up, hide the ground behind them and slide against each other as you move. Within ~10 m.
+  vec2 pofs = vec2(0.0);
+  float pomSh = 1.0;
+  float pk = (u_cache.w > 0.5 && u_pom > 0.5 && u_fxQ > 0.5) ? 1.0 - (u_fxQ > 1.5 ? smoothstep(6.5, 10.0, fd) : smoothstep(3.0, 5.0, fd)) : 0.0;   // v1.3.5: Low: off, Medium: ~5 m
+  if (pk > 0.01) {
+    vec3 V = normalize(u_camPos - v_wpos);
+    float vn = max(dot(V, n), 0.12);
+    vec2 dir = -V.xz / vn * 0.06 * pk;          // 6 cm of relief at most
+    vec2 cu0 = v_wpos.xz / u_cache.z;
+    vec2 gx = dFdx(cu0), gy = dFdy(cu0);
+    float lod = max(0.0, log2(max(length(gx), length(gy)) * 2048.0));
+    int N = fd < 4.0 ? 14 : 9;
+    float prevD = 0.0, prevH = textureLod(u_cache0N, cu0, lod).a, lay = 0.0, hit = 1.0;
+    for (int i = 1; i <= 14; i++) {
+      if (i > N) break;
+      lay = float(i) / float(N);
+      float h = textureLod(u_cache0N, cu0 + dir * lay / u_cache.z, lod).a;
+      if (lay >= 1.0 - h) {
+        float a0 = (1.0 - prevH) - prevD, a1 = (1.0 - h) - lay;
+        hit = mix(prevD, lay, a0 / max(a0 - a1, 1e-4));
+        break;
+      }
+      prevD = lay; prevH = h;
+    }
+    pofs = dir * hit;
+    // the stones' own shadows: a few steps toward the light from the hit point
+    vec3 L = u_sunDir.xyz;
+    if (L.y > 0.05) {
+      vec2 sdir = L.xz / max(L.y, 0.2) * 0.06 * pk / u_cache.z;
+      vec2 hp = cu0 + pofs / u_cache.z;
+      float h0 = textureLod(u_cache0N, hp, lod).a, occ = 0.0;
+      for (int j = 1; j <= 4; j++) {
+        float t = float(j) / 4.0 * (1.0 - h0);
+        occ = max(occ, textureLod(u_cache0N, hp + sdir * t, lod).a - (h0 + t));
+      }
+      pomSh = 1.0 - clamp(occ * 6.0, 0.0, 0.45) * pk;
+    }
+  }
+  vec3 wpP = v_wpos + vec3(pofs.x, 0.0, pofs.y);
   // the expensive photo-ground / snow / rock material comes ready-made from the clipmap: L0 at 2.5-11 m, L1 at
   // 11-40 m; only the ground right at the feet (and anything a cache does not cover yet) is computed live
   float w0 = u_cache.w > 0.5 ? smoothstep(2.0, 3.0, fd) * (1.0 - smoothstep(10.5, 11.5, fd)) : 0.0;
@@ -526,9 +621,9 @@ void main(){
   float wl = 1.0 - w0 - w1;
   vec3 sc = vec3(0.0), nb = vec3(0.0); float road = 0.0;
   if (w0 > 0.001) {
-    vec2 cu = v_wpos.xz / u_cache.z;
-    vec4 ca = texture(u_cache0A, cu);
-    sc += ca.rgb * ca.rgb * w0; road += ca.a * w0; nb += (texture(u_cache0N, cu).xyz * 2.0 - 1.0) * w0;
+    vec2 cu = wpP.xz / u_cache.z, gx = dFdx(v_wpos.xz / u_cache.z), gy = dFdy(v_wpos.xz / u_cache.z);
+    vec4 ca = textureGrad(u_cache0A, cu, gx, gy);
+    sc += ca.rgb * ca.rgb * w0; road += ca.a * w0; nb += (textureGrad(u_cache0N, cu, gx, gy).xyz * 2.0 - 1.0) * w0;
   }
   if (w1 > 0.001) {
     vec2 cu = v_wpos.xz / u_cache.x;
@@ -537,10 +632,11 @@ void main(){
   }
   if (wl > 0.001) {
     vec3 s2, n2; float r2;
-    terrainMaterial(v_wpos, n, v_cell, fd, s2, n2, r2);
+    terrainMaterial(wpP, n, v_cell + pofs / u_grid.y, fd, s2, n2, r2);
     sc += s2 * wl; road += r2 * wl; nb += n2 * wl;
   }
   nb = normalize(nb);
+  sc *= pomSh;
   float sh = shadowAt(v_wpos, n);
   if (road > 0.05 && fd < 30.0) {
     // dirt road depth: packed wheel ruts, and pebbles with a sunlit top and a shadow on the side away from the sun
@@ -691,18 +787,21 @@ void main(){
       float f = fract(sy);
       sc *= mix(vec3(1.0), mix(vec3(1.06, 1.0, 0.92), vec3(0.9, 0.95, 1.02), step(0.5, fract(sy * 0.5))) * (0.72 + 0.4 * smoothstep(0.0, 0.18, f)) * (1.0 + 0.18 * smoothstep(0.8, 0.97, f)), ck);
       float shelf = smoothstep(0.88, 0.99, f) * smoothstep(0.35, 0.6, n.y) * (1.0 - u_snow);
-      sc = mix(sc, vec3(0.1, 0.13, 0.05), shelf * 0.6 * ck);
+      sc = mix(sc, vec3(0.16, 0.25, 0.06), shelf * 0.75 * ck);   // v1.2: bright green grass on every ledge (limestone cliffs)
     }
   }
   if (v_wpos.y > 120.0) {
     // alpine look: snow clings to gentler faces above the snowline, steep faces show streaked rock
     vec2 sp = vec2(v_wpos.x + v_wpos.z * 0.6, v_wpos.y);
     float gul = vnoise(vec2(sp.x * 0.03, sp.y * 0.004));
-    float line = 210.0 + vnoise(v_wpos.xz * 0.004) * 70.0;
+    // v1.2: outside winter the snow keeps to the high, sheltered places: patches in the gullies and on ledges near the
+    // tops, with bare grey-brown rock faces below (was a white cap over most of the range all year)
+    float line = 210.0 + vnoise(v_wpos.xz * 0.004) * 70.0 + (1.0 - u_snow) * 105.0;
     float alt = smoothstep(line - 40.0, line + 30.0, v_wpos.y + gul * 30.0);
-    float slope = smoothstep(0.42, 0.72, n.y + (gul - 0.5) * 0.45 + vnoise(sp * 0.02) * 0.2);
+    float slope = smoothstep(mix(0.58, 0.42, u_snow), mix(0.82, 0.72, u_snow), n.y + (gul - 0.5) * 0.45 + vnoise(sp * 0.02) * 0.2);
     float snow = alt * slope;
     vec3 rockc = mix(vec3(0.17, 0.15, 0.13), vec3(0.38, 0.33, 0.27), vnoise(sp * vec2(0.02, 0.05))) * mix(0.75, 1.15, gul);
+    rockc = mix(rockc, vec3(0.46, 0.45, 0.42) * mix(0.85, 1.1, gul), smoothstep(0.5, 0.7, vnoise(v_wpos.xz * 0.0011 + 4.0)) * 0.8);   // v1.2: some ranges are pale limestone
     // sedimentary bands across the cliffs, bent by the gullies: the faces read as layered rock, not flat grey
     float band = 0.5 + 0.5 * sin(v_wpos.y * 0.2 + gul * 7.0 + vnoise(sp * 0.008) * 9.0 + vnoise(sp * 0.03) * 3.0);
     band *= smoothstep(0.25, 0.6, vnoise(sp * vec2(0.006, 0.02) + 5.0));  // strata show in patches, not as a regular stripe pattern
@@ -993,6 +1092,7 @@ int patchCount() { return g_lastCount; }
 const int BAKE_N = 2048, BAKE_T = 512;  // far ground (>50 m) colour bake: 0.6 m texels (was 3072: 2.25x the memory)
 int g_bakeNext = -1;
 float g_bakeSig = -1, g_bakePending = 0;
+bool g_bakeAllNext = false;  // test shots: finish the next season re-bake in one frame
 
 float bakeSig() {
   return (forest::rockMaskTexture() ? 0.5f : 0.0f) + std::round(season.autumn * 20) + std::round(season.snow * 20) * 31 + std::round(season.spring * 20) * 961 + std::round(season.dry * 20) * 29791;
@@ -1050,13 +1150,14 @@ void updateBake() {
   glBindTexture(GL_TEXTURE_2D, g_colorTex.id);
   glActiveTexture(GL_TEXTURE0);
   static int bakeTick = 0;
-  int n = first ? total : ((bakeTick++ % 3) == 0 ? 1 : 0);  // spread season re-bakes thinner: no GPU spikes
+  int n = (first || g_bakeAllNext) ? total : ((bakeTick++ % 3) == 0 ? 1 : 0);  // spread season re-bakes thinner: no GPU spikes
   for (int k = 0; k < n && g_bakeNext < total; k++) { bakeTile(g_bakeNext++); if (first) platform::pumpLoad(); }
   if (g_bakeNext >= total) {
     glBindTexture(GL_TEXTURE_2D, g_bakeTex);
     glGenerateMipmap(GL_TEXTURE_2D);
     g_bakeSig = g_bakePending;
     g_bakeNext = -1;
+    g_bakeAllNext = false;
   }
   glBindFramebuffer(GL_FRAMEBUFFER, prev);
   glViewport(vp[0], vp[1], vp[2], vp[3]);
@@ -1126,7 +1227,7 @@ void gcUpdate(GroundCache& c) {
   if (!c.fbo || std::getenv("HW_NOCACHE")) { c.valid = false; return; }
   const Vec3& cp = render::cam.pos;
   float cx = std::round(cp.x / c.SNAP) * c.SNAP, cz = std::round(cp.z / c.SNAP) * c.SNAP;
-  float sig = bakeSig();
+  float sig = g_bakeSig;   // v1.3: the finished bake, not the one still in progress (re-cache when the season re-bake lands)
   bool full = !c.valid || sig != c.sig || std::fabs(cx - c.x) >= c.S * 0.5f || std::fabs(cz - c.z) >= c.S * 0.5f;
   if (!full && cx == c.x && cz == c.z) {
     if (c.dirtyMips) {
@@ -1206,6 +1307,8 @@ void draw() {
     glBindTexture(GL_TEXTURE_2D, forest::rockMaskTexture() ? forest::rockMaskTexture() : g_blackTex());
     glActiveTexture(GL_TEXTURE0);
     s.set1i("u_rockMask", 30);
+    glActiveTexture(GL_TEXTURE0 + 41); glBindTexture(GL_TEXTURE_2D, render::rockDTexture());
+    glActiveTexture(GL_TEXTURE0 + 40); glBindTexture(GL_TEXTURE_2D_ARRAY, render::groundHeightTexture()); glActiveTexture(GL_TEXTURE0);
     for (auto& c : g_gc) gcUpdate(c);
     s.use();
     // 25/26 L1, 27/28 L0, 29 L2 (27-29 are the temporal-upscale inputs later in the frame; it binds its own)
@@ -1260,3 +1363,7 @@ void shutdown() {
 }
 
 }  // namespace terrain_render
+
+namespace terrain_render {
+void rebakeNow() { g_bakeAllNext = true; }
+}

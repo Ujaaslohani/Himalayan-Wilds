@@ -65,6 +65,7 @@ struct Voice {
   bool bus = false;
   const Clip* clip = nullptr;   // V_SAMPLE: recorded sound
   float rate = 1;               // V_SAMPLE playback rate (doppler)
+  bool ui = false;              // v1.2: started while the game was paused (menu clicks): plays; everything else waits
   float lpFar = 0;              // V_SAMPLE positional: head-shadow low-pass state of the far ear
 };
 
@@ -84,6 +85,7 @@ std::mutex g_mtx;
 std::vector<Voice> g_pending, g_voices;
 std::vector<float> g_noise;
 std::atomic<double> g_time{0};
+std::atomic<bool> g_paused{false};   // v1.2: pause menu open: every game sound holds where it is
 Bed g_beds[7];  // 0 wind, 1-3 river, 4 waterfall, 5 rain hiss, 6 rain body
 std::atomic<bool> g_sfxMuted{false}, g_musicMuted{false}, g_musicPlaying{false};
 std::atomic<float> g_musicVol{0.22f}, g_sfxVol{0.6f};
@@ -142,7 +144,7 @@ float expRamp(float a, float b, float t) {
 
 // ---- recorded ambience loops (assets/sounds/ambient), mixed in the callback; gains set from the game thread ----
 struct LoopPlayer { std::vector<const Clip*> clips; int cur = 0; size_t pos = 0; float gain = 0; std::atomic<float> target{0}; float tau = 1.5f; };
-enum { L_DAY, L_BIRDSWATER, L_STREAM, L_RAINNIGHT, L_STORM, L_COUNT };
+enum { L_DAY, L_BIRDSWATER, L_STREAM, L_RAINNIGHT, L_STORM, L_FESTIVAL, L_COUNT };
 LoopPlayer g_loops[L_COUNT];
 std::map<std::string, std::vector<Clip>> g_bank;   // foley/ambient one-shots by name prefix
 const std::vector<Clip>* bank(const char* name) { auto it = g_bank.find(name); return it == g_bank.end() || it->second.empty() ? nullptr : &it->second; }
@@ -160,7 +162,12 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
   float sv = g_sfxMuted ? 0.0f : g_sfxVol.load();
   const float dt = 1.0f / SR;
   double tBlockEnd = t0 + frames * (double)dt;
+  // v1.2 pause: game sounds freeze mid-note (their start slides with the clock, so they resume exactly where they
+  // stopped); ambience loops, insects, wind/rain beds and music hold too. Only sounds started in the menu play.
+  const bool paused = g_paused.load();
+  if (paused) for (auto& v : g_voices) if (!v.ui) v.start += frames * (double)dt;
   for (auto& v : g_voices) {
+    if (paused && !v.ui) continue;
     if (v.start >= tBlockEnd || t0 > v.start + v.dur + 0.03) continue;  // not started yet / finished: skip the whole block
     float pl = std::sqrt(0.5f * (1 - v.pan)), pr = std::sqrt(0.5f * (1 + v.pan));
     float g = 0;
@@ -226,7 +233,7 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
     }
   }
   // ambience loops: each runs on, switching to another take of the same kind at the end of a take (0.4 s crossfade)
-  {
+  if (!paused) {
     float sv0 = g_sfxMuted ? 0.0f : g_sfxVol.load();
     const float k = 1 - std::exp(-1.0f / (SR * 1.0f));
     for (auto& L : g_loops) {
@@ -251,7 +258,7 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
     }
   }
   // insect chorus
-  {
+  if (!paused) {
     float ct = g_crickTarget.load() * (g_sfxMuted ? 0 : 1), dtg = g_dayBugTarget.load() * (g_sfxMuted ? 0 : 1);
     float kk = 1 - std::exp(-dt / 2.0f);
     if (ct > 1e-5f || g_crickGain > 1e-5f) {
@@ -324,6 +331,7 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
   double tEnd = t0 + frames * (double)dt;
   g_voices.erase(std::remove_if(g_voices.begin(), g_voices.end(), [&](const Voice& v) { return tEnd > v.start + v.dur + 0.05; }), g_voices.end());
   for (auto& b : g_beds) {
+    if (paused) break;
     if (b.gain < 1e-5f && b.target < 1e-5f) continue;
     float kg = 1 - std::exp(-dt / b.tau), kf = 1 - std::exp(-dt / b.freqTau), kp = 1 - std::exp(-dt / 0.3f);
     for (ma_uint32 i = 0; i < frames; i++) {
@@ -340,7 +348,7 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
       o[i * 2 + 1] += s * pr;
     }
   }
-  if (g_musicOk && g_musicPlaying && !g_musicMuted) {
+  if (!paused && g_musicOk && g_musicPlaying && !g_musicMuted) {
     float mv = g_musicVol.load();
     size_t n = g_musicPcm.size();
     for (ma_uint32 i = 0; i < frames * 2; i++) {
@@ -369,7 +377,7 @@ double now() { return g_time.load() + 0.03; }
 void push(const Voice& v) {
   if (!g_ok) return;
   std::lock_guard<std::mutex> lk(g_mtx);
-  if (g_pending.size() < 64 && g_voices.size() < 160) g_pending.push_back(v);  // hard cap: the mixer never falls behind
+  if (g_pending.size() < 64 && g_voices.size() < 160) { g_pending.push_back(v); g_pending.back().ui = g_paused.load(); }  // hard cap: the mixer never falls behind
 }
 
 void blip(double at, Wave w, float f0, float f1, float dur, float gain) {
@@ -477,7 +485,7 @@ void loadAnimalClips() {
         ma_free(data, nullptr);
         g_bank[base].push_back(std::move(cl)); m++;
       }
-  const char* LN[L_COUNT] = {"day_outside", "birds_water", "stream", "rain_night", "storm"};
+  const char* LN[L_COUNT] = {"day_outside", "birds_water", "stream", "rain_night", "storm", "festival"};
   for (int i = 0; i < L_COUNT; i++) if (auto* b = bank(LN[i])) for (auto& c : *b) g_loops[i].clips.push_back(&c);
   std::printf("audio: %d ambience/foley recordings\n", m);
 }
@@ -751,6 +759,7 @@ void update(float) {}
 
 
 // ---- animal voices (synthesised): sp 1 boar, 3 wolf, 4 bear, 5 leopard; call 0 = warning, 1 = attack ----
+void setPaused(bool p) { g_paused = p; }
 bool playClip(const char* name, float gain, float pan, double delay) { return playClipRate(name, gain, pan, delay, 1.0f); }
 bool playClipRate(const char* name, float gain, float pan, double delay, float rate) {
   const std::vector<Clip>* b = bank(name);
@@ -951,6 +960,19 @@ void festivalStep(int k, float nearAmt) {
 }  // namespace
 
 void start() {}
+}  // namespace ambience
+
+namespace audio {
+float festivalBeat() {
+  // beats into the festival loop (120 bpm; the clip is the 64 s loop plus the 0.4 s crossfade overlap), -1 when silent
+  LoopPlayer& L = g_loops[L_FESTIVAL];
+  if (L.clips.empty() || L.gain < 0.005f) return -1;
+  size_t n = L.clips[L.cur]->pcm.size() / 2, loopN = n - (size_t)(0.4f * SR);
+  return (float)((double)(L.pos % loopN) / SR * 2.0);
+}
+}  // namespace audio
+
+namespace ambience {
 
 void ringBell(int strikes, float gap) {
   if (!g_ok || g_sfxMuted) return;
@@ -1176,7 +1198,14 @@ void update(float dt) {
     for (auto& cp : FIRES) fire = std::max(fire, 1 - hypot2(p.x - cp[0], p.z - cp[1]) / 12);
     if (fire > 0) crackle(fire);
   }
-  if (E.festival.t > 0) {
+  // v1.3.2: the festival band is a recorded-style loop (assets/sounds/ambient/festival.flac, tools/make_festival.py):
+  // dhol, nagara, manjira, a shehnai pair and narsingha calls, louder the nearer the hearth. The old synth beat only
+  // plays if that file is missing.
+  {
+    float nr = E.festival.t > 0 ? std::max(0.0f, 1 - hypot2(p.x, p.z) / 90) : 0.0f;
+    g_loops[L_FESTIVAL].target = 0.62f * nr * nr;
+  }
+  if (E.festival.t > 0 && g_loops[L_FESTIVAL].clips.empty()) {
     float nr = std::max(0.0f, 1 - hypot2(p.x, p.z) / 70);
     if (nr > 0) {
       beatT -= dt;

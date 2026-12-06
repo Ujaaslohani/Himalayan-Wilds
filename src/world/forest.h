@@ -9,6 +9,8 @@
 struct Blocker { float x, z, r; };
 
 namespace forest {
+void exportWeb(const char* path);
+void dbgSlot(const char* file, float x, float z);
 bool undergrowthNear(float x, float z, float r);   // a bush / fern / plant within r m
 unsigned rockMaskTexture();   // R8 stony-ground mask over the map (0 until the precompute finishes)
 float detailLevel();
@@ -17,6 +19,8 @@ extern void (*profClose)(int);
 void init();
 float grassDensity(float x, float z);
 void setBlockers(const std::vector<Blocker>& b);
+const std::vector<Blocker>& blockers();          // v1.3.4: the cleared circles (homes, temples): no trees there
+bool isBlocked(float x, float z, float pad = 0);
 void update(const Vec3& camPos, const Vec3& camFwd);
 void seasonJumped();  // season changed abruptly (save loaded / new game): recapture distant tree pictures at once
 void markDirty();

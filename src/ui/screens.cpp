@@ -1865,8 +1865,9 @@ void drawOptions(float W, float H) {
           st.drawDistance = DD[i]; st.shadowSize = SHS[i]; st.msaa = MS[i]; st.fxaa = true; st.grassRadius = GR[i]; st.fpsLimit = FPS[i];
           // v0.9.93: Low really drops the costly extras (vegetation density untouched): no volumetric light or fog,
           // no water reflections, no ambient occlusion, and the leaf pre-pass forced on
-          if (i == 0) { st.volumetric = false; st.volFog = false; st.waterRefl = false; st.ssao = false; st.leafPrepass = 1; }
-          else if (i == 1) { st.volFog = false; st.ssao = false; st.leafPrepass = 2; }
+          if (i == 0) { st.volumetric = false; st.volFog = false; st.waterRefl = false; st.ssao = false; st.leafPrepass = 1; st.surfaceFx = 0; st.adaptiveDetail = true; }
+          else if (i == 1) { st.volFog = false; st.ssao = false; st.leafPrepass = 2; st.surfaceFx = 1; }
+          else st.surfaceFx = 2;
           dirty();
           actions::notify(std::string(PN[i]) + " quality preset applied. Anti-aliasing changes take effect after a restart.");
         }
@@ -1879,6 +1880,11 @@ void drawOptions(float W, float H) {
       const char* SHN[3] = {"Low", "Medium", "High"};
       int si = st.shadowSize >= 2048 ? 2 : st.shadowSize >= 1536 ? 1 : 0;
       if (int d = optChoice(o, "Shadow quality", SHN[si], "Sharpness of sun shadows near you.")) { st.shadowSize = SH[(si + d + 3) % 3]; dirty(); }
+    }
+    {
+      const char* SFN[3] = {"Low", "Medium", "High"};
+      int sf = std::max(0, std::min(2, st.surfaceFx));
+      if (int d = optChoice(o, "Surface detail", SFN[sf], "3D relief on the ground and rocks (pebbles, gravel, cracks). Low turns it off: about 1-3 ms faster on entry-level cards.")) { st.surfaceFx = (sf + d + 3) % 3; dirty(); }
     }
     if (optSwitch(o, "Volumetric light", st.volumetric, "Sun beams through the trees, the mist and over ridges, strongest at dawn and dusk. About 1 ms on entry-level cards.")) { st.volumetric = !st.volumetric; dirty(); }
     if (optSwitch(o, "Water reflections", st.waterRefl, "Lakes and rivers mirror the trees, banks, houses and sky. About 1 ms while water is on screen.")) { st.waterRefl = !st.waterRefl; dirty(); }

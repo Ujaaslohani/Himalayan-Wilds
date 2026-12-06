@@ -457,10 +457,11 @@ void evaluate(const Pose& P, Mat4* D) {
     Vec3 h{-d.y, d.x, 0};
     return h.length() > 1e-5f ? h.normalized() : Vec3{1, 0, 0};
   };
-  set("lowerarm_l", Quat::axisAngle(hinge("upperarm_l", "lowerarm_l"), -(-0.45f + 0.25f * P.walk + P.elbowL)));
+  set("lowerarm_l", Z(-P.foldL) * Quat::axisAngle(hinge("upperarm_l", "lowerarm_l"), -(-0.45f + 0.25f * P.walk + P.elbowL)));
   set("lowerarm_r", Z(P.foldR) * Quat::axisAngle(hinge("upperarm_r", "lowerarm_r"), -(-0.45f + 0.25f * P.walk + P.elbowR)));  // fold about the bind-space Z: once the arm is raised forward that swings the forearm in toward the face
-  set("clavicle_l", Z(-0.05f));
-  set("clavicle_r", Z(0.05f));
+  float br = std::sin(P.breath) * P.breathK;   // v1.3.2: breathing lifts the shoulders and chest a little
+  set("clavicle_l", Z(-0.05f + 0.3f * P.shrug + 0.025f * br));
+  set("clavicle_r", Z(0.05f - 0.3f * P.shrug - 0.025f * br));
   // legs: hip swing, knee bends through the recovery half of each stride
   // knees: straight-ish while planted, bent ~50 deg as the leg swings through (lifts the foot clear)
   // knee flexes most just after toe-off (early swing, thigh still behind), ~45 deg, then straightens for heel strike
@@ -474,21 +475,29 @@ void evaluate(const Pose& P, Mat4* D) {
   float cph = std::cos(P.walkPhase) * wk;
   float tilt = 0.05f * cph;  // pelvis obliquity, ~3 deg
   float slide = 0.032f * cph / 0.85f;  // legs angle back under the shifted hips so the planted foot doesn't slide
-  set("thigh_l", Z(-add + tilt + slide) * X(-sw - 0.05f * wk));  // hips flex further forward than they extend back
-  set("thigh_r", Z(add + tilt + slide) * X(sw - 0.05f * wk));     // (thighs undo the pelvis tilt: legs stay plumb)
-  set("calf_l", X(kl));
-  set("calf_r", X(kr));
-  set("foot_l", Z(add) * X(-kl * 0.45f + std::cos(P.walkPhase) * 0.18f * wk));  // heel strike / toe off
-  set("foot_r", Z(-add) * X(-kr * 0.45f - std::cos(P.walkPhase) * 0.18f * wk));
+  // v1.3.2 sitting / squatting: hips flex by a, knees by k; the feet are turned back flat (a - k) and the body is
+  // moved down and back below so the feet stay where they stood. Weight shift: the unloaded knee eases forward.
+  float sa = 1.45f * P.sit + 1.65f * P.squat, sk = 1.45f * P.sit + 2.25f * P.squat + P.knee;
+  float spread = 0.1f * P.sit + 0.28f * P.squat;
+  float shL = std::max(0.0f, -P.shift) * 0.28f, shR = std::max(0.0f, P.shift) * 0.28f;   // knee of the unloaded leg
+  float tiltW = -0.05f * P.shift;   // hip drops on the unloaded side
+  set("thigh_l", Z(-add + tilt + slide - spread + tiltW) * X(-sw - 0.05f * wk - sa - shL * 0.5f));  // hips flex further forward than they extend back
+  set("thigh_r", Z(add + tilt + slide + spread + tiltW) * X(sw - 0.05f * wk - sa - shR * 0.5f));     // (thighs undo the pelvis tilt: legs stay plumb)
+  set("calf_l", X(kl + sk + shL));
+  set("calf_r", X(kr + sk + shR));
+  set("foot_l", Z(add + spread) * X(-kl * 0.45f + std::cos(P.walkPhase) * 0.18f * wk + sa - sk - shL * 0.5f));  // heel strike / toe off
+  set("foot_r", Z(-add - spread) * X(-kr * 0.45f - std::cos(P.walkPhase) * 0.18f * wk + sa - sk - shR * 0.5f));
   // the hip turn and tilt are undone gradually over the three spine joints (never more than ~3-4 deg at one joint):
   // a single sharp counter-twist at the waist made the coat and the robe below it look like two separate pieces
   float hipYaw = -std::sin(P.walkPhase) * 0.07f * wk;
-  set("pelvis", Y(hipYaw) * Z(-tilt));  // hips turn with the stride and drop on the swing side
-  set("spine_01", Y(-hipYaw * 0.45f) * Z(tilt * 0.45f) * X(P.lean * 0.5f));
-  set("spine_03", Y(-hipYaw * 0.45f) * Z(tilt * 0.45f));
-  set("spine_02", Y(-hipYaw * 0.55f) * Z(tilt * 0.4f) * X(P.lean * 0.5f + 0.04f * wk));  // shoulders end up gently counter-rotated
-  set("neck_01", Z(-tilt * 0.3f) * Y(P.headYaw * 0.4f));  // head stays level
-  set("head", Y(P.headYaw * 0.6f) * X(P.headPitch));
+  float lean = P.lean + 0.42f * P.squat + 0.05f * P.sit;   // squatting: chest forward over the knees for balance
+  float tw = P.twist;
+  set("pelvis", Y(hipYaw) * Z(-tilt - tiltW));  // hips turn with the stride and drop on the swing side
+  set("spine_01", Y(-hipYaw * 0.45f + tw * 0.3f) * Z(tilt * 0.45f + tiltW * 0.5f) * X(lean * 0.5f));
+  set("spine_03", Y(-hipYaw * 0.45f + tw * 0.3f) * Z(tilt * 0.45f + tiltW * 0.3f) * X(-0.02f * br));
+  set("spine_02", Y(-hipYaw * 0.55f + tw * 0.3f) * Z(tilt * 0.4f) * X(lean * 0.5f + 0.04f * wk - 0.02f * br));  // shoulders end up gently counter-rotated
+  set("neck_01", Z(-tilt * 0.3f - tiltW * 0.4f) * Y(P.headYaw * 0.4f) * X(-lean * 0.3f));  // head stays level (and up when bent over)
+  set("head", Y(P.headYaw * 0.6f) * X(P.headPitch - lean * 0.2f) * Z(P.headRoll));
   for (int j = 0; j < g_nJ; j++) {
     const Vec3& pv = g_piv[j];
     Mat4 L = Mat4::translate(pv) * Mat4::compose({0, 0, 0}, R[j], {1, 1, 1}) * Mat4::translate({-pv.x, -pv.y, -pv.z});
@@ -496,8 +505,17 @@ void evaluate(const Pose& P, Mat4* D) {
   }
   // body rises over the planted leg and dips at each heel strike (twice per cycle)
   float bob = (std::fabs(std::cos(P.walkPhase)) - 0.64f) * 0.025f * wk;
-  float sway = -0.032f * cph;  // body over the planted foot (character's right is -X)
-  if (bob != 0 || sway != 0) { Mat4 T = Mat4::translate({sway, bob, 0}); for (int j = 0; j < g_nJ; j++) D[j] = T * D[j]; }
+  float sway = -0.032f * cph + 0.045f * P.shift;  // body over the planted foot (character's right is -X)
+  float back = 0;
+  if (sa > 0.001f || sk > 0.001f) {
+    // the ankle moved by the hip and knee bends; move the body the other way so it stays on the ground
+    float Lt = (g_piv[jointIndex("calf_l")] - g_piv[jointIndex("thigh_l")]).length();
+    float Ls = (g_piv[jointIndex("foot_l")] - g_piv[jointIndex("calf_l")]).length();
+    float sh = sk - sa;   // shin's forward tilt
+    bob -= Lt * (1 - std::cos(sa)) + Ls * (1 - std::cos(sh));
+    back = -(Lt * std::sin(sa) - Ls * std::sin(sh));
+  }
+  if (bob != 0 || sway != 0 || back != 0) { Mat4 T = Mat4::translate({sway, bob, back}); for (int j = 0; j < g_nJ; j++) D[j] = T * D[j]; }
 }
 }  // namespace
 

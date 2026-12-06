@@ -2146,6 +2146,26 @@ std::vector<uint8_t> composeCluster(const std::vector<uint8_t>& ph, int pw, int 
   return out;
 }
 
+struct MtSpecies { const char* key; int variants; const char* bark; const char* leafMat; bool under; };
+static const std::vector<MtSpecies>& mtSpecies() {
+  static const std::vector<MtSpecies> S = {
+      {"alder", 6, "textures/mt/alder_bark.jpg", "leaves_alder", false},   // Alnus (Himalayan alder country)
+      {"maple", 6, "textures/mt/maple_bark.jpg", "leaves_maplemt", false},   // Acer
+      {"abelia", 4, "textures/mt/abelia_bark.jpg", "foliage_abelia", true},   // understorey shrubs
+      {"cistus", 6, "textures/mt/cistus_bark.jpg", "foliage_cistus", true},
+      // v1.3.7: free plant pack (photo textures, used as modelled)
+      {"fern", 4, "textures/bark_rhodo.jpg", "foliage_fern", true},
+      {"nettle", 2, "textures/bark_rhodo.jpg", "foliage_nettle", true},
+      {"moss", 3, "textures/bark_rhodo.jpg", "foliage_moss", true},
+  };
+  return S;
+}
+std::vector<std::string> mtTreeFiles() {
+  std::vector<std::string> out;
+  for (const MtSpecies& ms : mtSpecies()) for (int i = 1; i <= ms.variants; i++) { char b[64]; std::snprintf(b, sizeof b, "mtree:%s-%02d", ms.key, i); out.push_back(b); }
+  return out;
+}
+
 void buildProcTrees() {
   const char* matLeaf[T_COUNT] = {"leaves_oak", "leaves_maple", "leaves_birch", "pine_needles_cedar", "leaves_rhodo"};
   auto files = procTreeFiles();
@@ -2289,6 +2309,74 @@ void buildProcTrees() {
     totalTris += a->tris;
     if (std::getenv("HW_TRIS")) std::fprintf(stderr, "proctree %s: %d tris, h %.1f\n", files[vi].c_str(), a->tris, a->bmax.y);
     g_assets[files[vi]] = std::move(a);
+    }
+  }
+  // ---- v1.3.6: plants baked from Maxtree photo models (tools/bake_tree.py): decimated bark + leaf-cluster cards whose
+  // pictures are rendered from the plant's own leaves, one shared card atlas per species ----
+  for (const MtSpecies& ms : mtSpecies()) {
+    platform::pumpLoad();
+    int aw = 0, ah = 0;
+    std::vector<uint8_t> atl = loadImageRGBA(std::string("textures/mt/") + ms.key + "_cards.png", aw, ah);
+    if (atl.empty()) { std::fprintf(stderr, "mt %s: card atlas missing\n", ms.key); continue; }
+    g_procTex.push_back(std::make_unique<Texture>(uploadTextureRGBA(atl.data(), aw, ah, true, true, true, false)));
+    const Texture* cardTex = g_procTex.back().get();
+    int bw = 0, bh = 0;
+    std::vector<uint8_t> brk = loadImageRGBA(ms.bark, bw, bh);
+    if (brk.empty()) { brk = makeBark(T_OAK, 256); bw = bh = 256; }
+    g_procTex.push_back(std::make_unique<Texture>(uploadTextureRGBA(brk.data(), bw, bh, true, true, false, true)));
+    const Texture* barkTex = g_procTex.back().get();
+    for (int vi = 1; vi <= ms.variants; vi++) {
+      char base[160];
+      std::snprintf(base, sizeof base, "models/mt/%s_%02d", ms.key, vi);
+      MeshData bark = loadHwm(std::string(base) + "_bark.hwm", Color{1, 1, 1}, 1, 1);
+      // v1.3.12: the photo pack plants (fern 2.5-4.6k, nettle 3k, moss 1.6k triangles) use their 40% version up close
+      // too: in a forest a few hundred of them are in range and the full meshes reached 5M triangles
+      const bool heavyPack = !std::strcmp(ms.key, "fern") || !std::strcmp(ms.key, "nettle") || !std::strcmp(ms.key, "moss");
+      MeshData leaves = loadHwm(std::string(base) + (heavyPack ? "_lod.hwm" : "_leaves.hwm"), Color{1, 1, 1}, 1, 1);
+      if (leaves.idx.empty()) { std::fprintf(stderr, "mt %s: missing\n", base); continue; }
+      MeshData lodSrc = leaves;
+      // (no trimCards here: each card already hugs its leaf cluster, and trimming to 8-sided hulls tripled the triangles)
+      {
+        AOGrid g;
+        if (!bark.idx.empty()) g.add(bark);
+        g.add(leaves);
+        g.build(80);
+        float ext = std::max(leaves.bmax.y - std::min(leaves.bmin.y, bark.idx.empty() ? leaves.bmin.y : bark.bmin.y), 1.0f);
+        g.maxDist = ext * 0.3f;
+        g.groundY = (bark.idx.empty() ? leaves.bmin.y : bark.bmin.y) + 0.05f;
+        const bool noAO = ms.under;   // dense small shrubs: the AO grid shades them to black
+        if (!bark.idx.empty() && !noAO) g.applyGLB(bark, 0.8f, false);
+        if (!noAO) { g.applyGLB(leaves, ms.under ? 0.45f : 0.7f, true); g.applyGLB(lodSrc, ms.under ? 0.45f : 0.7f, true); }
+      }
+      auto a = std::make_unique<Asset>();
+      char fname[96];
+      std::snprintf(fname, sizeof fname, "mtree:%s-%02d", ms.key, vi);
+      a->file = fname;
+      for (int part = 0; part < 2; part++) {
+        MeshData& md = part == 0 ? bark : leaves;
+        if (md.idx.empty()) continue;
+        AssetPart ap;
+        if (part == 1 && !ms.under) { buildCardStream(md); ap.cardLod = !md.card.empty(); }
+        ap.mesh = uploadMesh(md);
+        // v1.3.9: undergrowth plants: the far version is tools/make_plant_lods.py output (~40% of the leaf pieces). The
+        // clustered LOD came out empty for these photo plants (they vanished a few metres away), and the full mesh as
+        // far version (v1.3.8) tripled the triangle count the auto-detail budget sees, which then shrank every ring
+        MeshData ld = ms.under ? (part == 1 ? loadHwm(std::string(base) + "_lod.hwm", Color{1, 1, 1}, 1, 1) : md) : part == 0 ? makeLod(md, false, ms.under, 48.0f) : makeLod(lodSrc, true, ms.under);
+        if (!ld.idx.empty()) ap.lod = uploadMesh(ld);
+        ap.mat.name = part == 0 ? std::string("bark_mt_") + ms.key : ms.leafMat;
+        ap.mat.cutout = part == 1;
+        const bool packPlant = !std::strcmp(ms.key, "fern") || !std::strcmp(ms.key, "nettle") || !std::strcmp(ms.key, "moss");
+        ap.mat.base = part == 1 && packPlant ? Color{1.7f, 1.7f, 1.6f} : part == 1 && ms.under ? Color{1.3f, 1.3f, 1.25f} : Color{1, 1, 1};   // shrub foliage sits low in the grass, in its own shade
+        ap.mat.tex = part == 0 ? barkTex : cardTex;
+        ap.mat.kind = kindFor(ap.mat.name, ms.under ? "under" : "tree");
+        a->tris += (int)md.idx.size() / 3;
+        a->bmin = Vec3(std::min(a->bmin.x, md.bmin.x), std::min(a->bmin.y, md.bmin.y), std::min(a->bmin.z, md.bmin.z));
+        a->bmax = Vec3(std::max(a->bmax.x, md.bmax.x), std::max(a->bmax.y, md.bmax.y), std::max(a->bmax.z, md.bmax.z));
+        a->parts.push_back(std::move(ap));
+      }
+      if (std::getenv("HW_TRIS")) std::fprintf(stderr, "mtree %s: %d tris, h %.1f\n", fname, a->tris, a->bmax.y);
+      totalTris += a->tris;
+      g_assets[fname] = std::move(a);
     }
   }
   // ---- procedural undergrowth & rocks (replace heavy GLBs) ----

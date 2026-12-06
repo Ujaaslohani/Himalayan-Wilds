@@ -648,7 +648,8 @@ void drawTransparent() {
       glDepthMask(GL_TRUE);
     }
   }
-  if (!g_fires.empty()) {  // v1.1.11: smoke above each fire
+  static const bool noSmoke = std::getenv("HW_NOSMOKE") != nullptr;  // A/B switch
+  if (!g_fires.empty() && !noSmoke) {  // v1.1.11: smoke above each fire
     static GLuint vao = 0;
     if (!vao) glGenVertexArrays(1, &vao);
     Shader& sm = render::program("smoke", SMOKE_VS, SMOKE_FS);
@@ -678,15 +679,15 @@ void drawTransparent() {
       Leaf& l = leaves[i];
       l.ph += dt * l.sp;
       l.p.y -= l.vy * dt * (0.7f + 0.5f * std::fabs(std::sin(l.ph * 1.7f)));   // flat-on it floats, edge-on it drops
-      l.p.x += (std::sin(l.ph) * 0.6f + wind.dirX * wind.strength * 0.9f) * dt;
-      l.p.z += (std::cos(l.ph * 0.8f) * 0.6f + wind.dirZ * wind.strength * 0.9f) * dt;
+      l.p.x += (std::sin(l.ph) * 0.4f + wind.dirX * wind.strength * 0.45f) * dt;   // v1.3.4: they drift less far from their tree
+      l.p.z += (std::cos(l.ph * 0.8f) * 0.4f + wind.dirZ * wind.strength * 0.45f) * dt;
       float g = world::getTerrainHeight(l.p.x, l.p.z);
-      if (l.p.y < g + 0.03f || std::hypot(l.p.x - P.x, l.p.z - P.z) > 22) { leaves[i] = leaves.back(); leaves.pop_back(); } else i++;
+      if (l.p.y < g + 0.03f || std::hypot(l.p.x - P.x, l.p.z - P.z) > 22 || forest::isBlocked(l.p.x, l.p.z)) { leaves[i] = leaves.back(); leaves.pop_back(); } else i++;
     }
     for (int tries = 0; tries < 6 && (int)leaves.size() < want; tries++) {
       float a = rnd() * 6.283f, r = 2 + rnd() * 16;
       float x = P.x + std::cos(a) * r, z = P.z + std::sin(a) * r;
-      if (envmap::canopyAt(x, z) < 0.25f) continue;
+      if (envmap::canopyAt(x, z) < 0.45f || forest::isBlocked(x, z, 4)) continue;   // v1.3.4: only under real canopy, never over a clearing
       leaves.push_back({Vec3(x, world::getTerrainHeight(x, z) + 3 + rnd() * 7, z), 0.5f + rnd() * 0.5f, rnd() * 6.28f, 1.5f + rnd() * 2.5f});
     }
     if (!leaves.empty()) {
@@ -787,7 +788,10 @@ void drawTransparent() {
     }
   }
   {  // spindrift plumes (windy, clear-ish days; strongest in winter)
-    float str = (0.6f + 0.4f * season.snow) * E.daylight;
+    // v1.2: spindrift only blows off the peaks in fair, dry weather (it read as smoke in rain); fades out as rain or
+    // storm builds, and is gentler outside winter
+    float wet = std::min(1.0f, sky::rainAmount() * 6.0f);
+    float str = (0.35f + 0.65f * season.snow) * E.daylight * (1.0f - wet);
     if (str > 0.05f && !world::BACKDROP_PEAKS.empty()) {
       static GLuint vao = 0;
       if (!vao) glGenVertexArrays(1, &vao);

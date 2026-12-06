@@ -7,6 +7,7 @@
 #include "../render/sky.h"
 #include "village.h"
 #include "../render/mhuman.h"
+#include "../audio/audio.h"
 #include "buildings.h"
 #include "resources.h"
 #include "npcs.h"
@@ -935,6 +936,26 @@ static Vec3 lin(uint32_t c) {
   auto f = [](float v) { v /= 255.0f; return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); };
   return {f((float)(c & 255)), f((float)((c >> 8) & 255)), f((float)((c >> 16) & 255))};
 }
+// v1.3.2 villager body language: each villager's pose is built from what they are doing (working, dancing, talking,
+// warming up at the hearth, greeting the player, sheltering from rain or cold, flinching at lightning, or one of a set
+// of idle habits that changes every ten seconds or so), then eased toward over ~0.2 s so nothing snaps.
+struct VAnim { mh::Pose cur; bool has = false; int greetDay = -1; float greetT = -99; bool wave = false; float flinchT = -99; };   // greetDay: once a day each
+static std::unordered_map<int, VAnim> g_vanim;
+static float vh(int a, int b) { unsigned h = (unsigned)a * 73856093u ^ (unsigned)b * 19349663u; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15; return (h & 0xffff) / 65535.0f; }
+static float sstepf(float a, float b, float x) { float t = clampf((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+static void blendPose(mh::Pose& c, const mh::Pose& t, float k) {
+  auto L = [k](float& a, float b) { a += (b - a) * k; };
+  L(c.walk, t.walk); L(c.armL, t.armL); L(c.armR, t.armR); L(c.elbowL, t.elbowL); L(c.elbowR, t.elbowR); L(c.armOutL, t.armOutL); L(c.armOutR, t.armOutR);
+  L(c.foldR, t.foldR); L(c.foldL, t.foldL); L(c.headYaw, t.headYaw); L(c.headPitch, t.headPitch); L(c.lean, t.lean); L(c.armSwing, t.armSwing);
+  L(c.sit, t.sit); L(c.squat, t.squat); L(c.knee, t.knee); L(c.shift, t.shift); L(c.breathK, t.breathK); L(c.shrug, t.shrug); L(c.twist, t.twist); L(c.headRoll, t.headRoll);
+  c.walkPhase = t.walkPhase; c.speed = t.speed; c.breath = t.breath;
+}
+static void armsCrossed(mh::Pose& P) { P.armL = P.armR = 0.28f; P.elbowL = P.elbowR = 2.05f; P.foldL = P.foldR = -0.85f; P.armOutL = P.armOutR = -0.05f; P.armSwing = 0.05f; }
+static void handsBehind(mh::Pose& P) { P.armL = P.armR = -0.42f; P.elbowL = P.elbowR = 0.95f; P.foldL = P.foldR = -0.5f; P.armOutL = P.armOutR = -0.05f; P.armSwing = 0.08f; }
+static void handsOnHips(mh::Pose& P) { P.armL = P.armR = -0.35f; P.elbowL = P.elbowR = 1.7f; P.armOutL = P.armOutR = 0.45f; P.foldL = P.foldR = 0.75f; }
+static void namaste(mh::Pose& P) { P.armL = P.armR = 0.55f; P.elbowL = P.elbowR = 1.95f; P.armOutL = P.armOutR = -0.38f; P.foldL = P.foldR = -0.55f; P.headPitch = 0.3f; P.lean = 0.12f; }
+static void handOverHead(mh::Pose& P) { P.armR = 2.7f; P.elbowR = 2.2f; P.armOutR = 0.3f; }
+
 static void fillResidentsInner(bool shadow) {
   if (!shadow) { static float last = -1; g_headDt = last < 0 ? 0 : clampf(E.clock - last, 0, 0.1f); last = E.clock; }
   const Vec3& p = E.player.pos;
@@ -1019,21 +1040,135 @@ static void fillResidentsInner(bool shadow) {
       if (std::getenv("HW_MHWALK")) { it.pose.walk = 1; it.pose.speed = 1.3f; it.pose.walkPhase = (float)r.id * 0.9f; }  // test: freeze mid-stride
       it.pose.lean = r.carry >= 0 ? 0.15f : 0.0f;
       bool dance = !chop && E.festival.t > 0 && hypot2(r.x, r.z) < 8;
-      if (chop) {
-        // the work pose fits the job: axe / pick swings at wood and stone, stooped gathering at herbs, hands on the counter otherwise
-        float w = std::sin(E.clock * 3.2f + r.id);
-        if (r.nodeId >= 0 && (r.job == "woodcutter" || r.job == "quarry")) {
-          float sw = 0.5f + 0.5f * w;  // raise slowly, strike
-          it.pose.armL = it.pose.armR = 0.5f + 0.9f * sw * sw; it.pose.elbowL = it.pose.elbowR = 0.35f; it.pose.lean = 0.12f + 0.12f * (1 - sw);
-        } else if (r.nodeId >= 0) {
-          it.pose.lean = 0.55f; it.pose.armL = 0.55f + 0.15f * w; it.pose.armR = 0.6f - 0.15f * w; it.pose.elbowL = it.pose.elbowR = 0.3f; it.pose.headPitch = 0.2f;
-        } else {
-          it.pose.armL = it.pose.armR = 0.3f; it.pose.elbowL = it.pose.elbowR = 0.55f + 0.05f * w;
+      {
+        mh::Pose& P = it.pose;
+        VAnim& A = g_vanim[r.id];
+        const float t = E.clock;
+        const bool walking = r.speed >= 0.1f, elder = v == 2;
+        const bool lantern = E.daylight < 0.3f && !chop && !dance && r.carry < 0;
+        const float rain = sky::rainAmount(), cold = clampf(season.snow * 1.4f, 0, 1);
+        const float pd = hypot2(r.x - p.x, r.z - p.z);
+        float toPlayer = std::atan2(p.x - r.x, p.z - r.z) - r.yaw;
+        while (toPlayer > PI) toPlayer -= TAU;
+        while (toPlayer < -PI) toPlayer += TAU;
+        P.breath = t * 1.75f + r.id;
+        P.breathK = walking ? 0.4f : 1.0f;
+        if (!shadow) {
+          if (sky::lightningFlash() > 0.5f && t - A.flinchT > 1.5f) A.flinchT = t + vh(r.id, 41) * 0.15f;   // not all at once
+          if (A.greetDay != season.day && !chop && !dance && pd < (walking ? 7.0f : 4.5f) && std::fabs(toPlayer) < 1.4f && r.carry < 0) {
+            A.greetDay = season.day; A.greetT = t; A.wave = walking || vh(r.id, 5) < 0.25f;   // greets you once a day
+          }
         }
+        const float greet = (t - A.greetT) < (A.wave ? 1.6f : 2.2f) ? 1.0f : 0.0f;
+        const float flinch = (t >= A.flinchT && t - A.flinchT < 0.9f) ? 1.0f : 0.0f;
+        if (chop) {
+          // the work pose fits the job: axe / pick swings at wood and stone, squatting to pick at herbs and
+          // berries, hands on the counter otherwise
+          if (r.nodeId >= 0 && (r.job == "woodcutter" || r.job == "quarry")) {
+            // a full swing: wind up over the right shoulder, strike down fast, hold on impact, ease back
+            float u = std::fmod(t / 2.3f + vh(r.id, 1), 1.0f), arm, elbow, tw, ln, kn = 0;
+            if (u < 0.5f) { float w = sstepf(0, 0.5f, u); arm = 0.4f + 2.2f * w; elbow = 0.3f + 0.6f * w; tw = -0.35f * w; ln = 0.05f - 0.12f * w; }
+            else if (u < 0.6f) { float k = (u - 0.5f) / 0.1f; k = k * k; arm = 2.6f - 2.4f * k; elbow = 0.9f - 0.7f * k; tw = -0.35f + 0.5f * k; ln = -0.07f + 0.47f * k; kn = 0.2f * k; }
+            else if (u < 0.75f) { float k = (u - 0.6f) / 0.15f; arm = 0.2f + 0.04f * std::sin(k * 9); elbow = 0.2f; tw = 0.15f; ln = 0.4f; kn = 0.2f; }
+            else { float k = sstepf(0.75f, 1.0f, u); arm = 0.2f + 0.2f * k; elbow = 0.2f + 0.1f * k; tw = 0.15f * (1 - k); ln = 0.4f - 0.35f * k; kn = 0.2f * (1 - k); }
+            P.armL = P.armR = arm; P.elbowL = P.elbowR = elbow; P.twist = tw; P.lean = ln; P.knee = kn;
+            P.foldL = P.foldR = -0.15f; P.armOutL = P.armOutR = -0.1f; P.headPitch = 0.15f; P.breathK = 1.4f;
+          } else if (r.nodeId >= 0) {
+            // squatting to pick: the right hand reaches down and back up to the basket, the left forearm on the knee
+            float w = std::sin(t * 2.4f + r.id);
+            P.squat = 0.85f; P.armR = 0.95f + 0.35f * w; P.elbowR = 0.3f + 0.3f * (1 - w) * 0.5f; P.armL = 0.55f; P.elbowL = 0.85f;
+            P.headPitch = 0.35f; P.twist = 0.1f * w;
+          } else {
+            P.armL = P.armR = 0.45f; P.elbowL = P.elbowR = 0.7f + 0.05f * std::sin(t * 3.2f + r.id); P.lean = 0.1f;
+            P.shift = 0.6f * std::sin(t * 0.3f + r.id);
+            if (std::fmod(t + r.id * 3.1f, 7.0f) < 1.6f) { P.armR = 0.7f + 0.15f * std::sin(t * 4); P.elbowR = 0.9f; }   // points at the goods
+          }
+        } else if (dance) {
+          // Nati: arms out to link hands with the dancers either side, a step on every beat of the band, a knee dip
+          // on the beat, shoulders and head swaying; every 16 beats the hands go up with a shout
+          float b = audio::festivalBeat();
+          if (b < 0) b = t * 2.0f;
+          P.walk = 0.35f; P.speed = -1; P.walkPhase = b * PI + (r.id & 1) * 0.0f;
+          P.armOutL = P.armOutR = 0.8f; P.armL = P.armR = 0.15f; P.elbowL = P.elbowR = 0.35f;
+          float c = std::cos(b * TAU);
+          P.knee = 0.22f * std::max(0.0f, c) * std::max(0.0f, c);
+          P.twist = 0.12f * std::sin(b * PI); P.headRoll = 0.07f * std::sin(b * PI); P.shrug = 0.15f * std::max(0.0f, std::sin(b * TAU));
+          float bar = std::fmod(b, 16.0f);
+          if (bar > 12.0f) { float k = sstepf(12, 12.5f, bar) * (1 - sstepf(15.5f, 16, bar)); P.armL = P.armR = 0.15f + 2.2f * k; P.armOutL = P.armOutR = 0.8f - 0.4f * k; P.headPitch = -0.2f * k; }
+          P.breathK = 1.4f;
+        } else if (walking) {
+          if (r.carry < 0) {
+            if (elder && !lantern) { handsBehind(P); P.lean = 0.2f; }
+            if (cold > 0.3f && (r.id & 1) && !lantern) { armsCrossed(P); P.shrug = 0.35f + 0.1f * cold; }
+          }
+          if (rain > 0.2f) {
+            P.shrug = std::max(P.shrug, 0.45f * std::min(1.0f, rain * 2)); P.headPitch = 0.25f; P.lean += 0.1f;
+            if (r.carry < 0 && !lantern && r.id % 3 == 0) handOverHead(P);
+          }
+          if (greet > 0 && A.wave && !lantern) { P.armR = 2.6f; P.elbowR = 0.5f; P.foldR = 0.35f * std::sin(t * 10); P.headYaw = clampf(toPlayer, -1, 1); }
+        } else {
+          // standing about
+          bool talking2 = talking && r.talkWith >= 0;
+          int lo = std::min(r.id, r.talkWith), hi = std::max(r.id, r.talkWith);
+          bool speaker = !talking2 || ((int)((t + vh(lo, hi) * 7) / 3.2f) % 2) == (r.id == lo ? 0 : 1);
+          if (greet > 0) {
+            if (A.wave) { P.armR = 2.6f; P.elbowR = 0.5f; P.foldR = 0.35f * std::sin(t * 10); }
+            else namaste(P);
+            P.headYaw = clampf(toPlayer, -1.1f, 1.1f);
+          } else if (talking) {
+            if (speaker) {   // talks with both hands
+              P.armR = 0.35f + 0.2f * std::sin(t * 2.3f + r.id); P.elbowR = 0.9f + 0.3f * std::sin(t * 3.1f); P.foldR = 0.2f * std::sin(t * 2);
+              P.armL = 0.25f + 0.15f * std::sin(t * 1.7f); P.elbowL = 0.7f; P.headPitch = 0.06f * std::sin(t * 4); P.shift = 0.4f * std::sin(t * 0.3f + r.id);
+            } else {         // listens: arms folded or behind the back, nods now and then
+              if (r.id & 1) armsCrossed(P); else handsBehind(P);
+              P.headPitch = 0.13f * std::max(0.0f, std::sin(t * 3.0f)) * (std::fmod(t + r.id, 4.0f) < 1.3f ? 1.0f : 0.0f);
+              P.headRoll = 0.06f; P.shift = -0.5f;
+            }
+            if (vh(r.id, (int)(t / 9)) < 0.15f && std::fmod(t, 9.0f) < 1.5f) { P.shrug = 0.6f * std::fabs(std::sin(t * 14)); P.lean += 0.1f; P.headPitch = -0.15f; }   // a laugh
+          } else if (hypot2(r.x, r.z) < 7 && (E.daylight < 0.35f || cold > 0.3f)) {
+            // at the hearth: hands held out to the fire and rubbed, some squat down close to it
+            if (vh(r.id, 7) < 0.5f) { P.squat = 0.85f; P.armL = P.armR = 0.9f; P.elbowL = P.elbowR = 0.45f; }
+            else { P.armL = P.armR = 0.85f; P.elbowL = P.elbowR = 0.5f; P.lean = 0.08f; }
+            P.foldL = P.foldR = 0.25f + 0.15f * std::sin(t * 6 + r.id);
+            float toFire = std::atan2(-r.x, -r.z) - r.yaw; while (toFire > PI) toFire -= TAU; while (toFire < -PI) toFire += TAU;
+            P.headYaw = clampf(toFire, -1, 1);
+          } else if (cold > 0.3f) {
+            armsCrossed(P); P.shrug = 0.45f + 0.05f * std::sin(t * 19);
+            P.twist = 0.025f * std::sin(t * 23); P.shift = 0.5f * std::sin(t * 0.4f + r.id);   // shivering, stamping from foot to foot
+          } else if (rain > 0.2f) {
+            P.shrug = 0.5f; P.headPitch = 0.3f;
+            if (r.id & 1) handOverHead(P); else armsCrossed(P);
+          } else {
+            // idle habits, a new one every ~11 s (elders keep their hands behind the back and squat more often)
+            float st = (t + vh(r.id, 3) * 20) / 11.0f;
+            int slot = (int)st; float inSlot = (st - slot) * 11.0f;
+            int act = (int)(vh(r.id, slot) * 8);
+            if (elder && act == 2) act = 3;
+            switch (act) {
+              default: P.shift = 0.8f * std::sin(t * 0.21f + r.id); P.armL = P.armR = std::sin(t * 1.6f + r.id) * 0.04f; break;
+              case 1: armsCrossed(P); P.shift = 0.6f; break;
+              case 2: handsOnHips(P); P.shift = -0.6f; break;
+              case 3: handsBehind(P); P.shift = 0.3f * std::sin(t * 0.2f); P.lean = elder ? 0.15f : 0.0f; break;
+              case 4: P.squat = 0.9f; P.armL = P.armR = 0.55f; P.elbowL = P.elbowR = 0.5f; break;   // resting on the heels, forearms on the knees
+              case 5: P.twist = 0.35f * std::sin(t * 0.5f + r.id); P.headYaw += 0.4f * std::sin(t * 0.7f); P.shift = -0.4f; break;   // looks around
+              case 6: { float k = sstepf(0, 0.8f, inSlot) * (1 - sstepf(2.6f, 3.4f, inSlot));   // a big stretch
+                P.armL = P.armR = 2.9f * k; P.elbowL = P.elbowR = 0.2f; P.lean = -0.12f * k; P.headPitch = -0.2f * k; P.breathK = 1 + k; break; }
+              case 7: { float k = sstepf(0, 0.5f, inSlot) * (1 - sstepf(2.2f, 2.8f, inSlot));   // scratches the head
+                P.armR = 2.5f * k; P.elbowR = 2.3f * k; P.foldR = (0.4f + 0.15f * std::sin(t * 12)) * k; P.headRoll = 0.1f * k; break; }
+            }
+          }
+        }
+        if (flinch > 0) {   // lightning: shoulders up, arms in, a half step down
+          P.shrug = 1; P.armL = P.armR = 1.1f; P.elbowL = P.elbowR = 1.9f; P.foldL = P.foldR = -0.6f; P.lean = -0.08f; P.headPitch = 0.25f; P.knee = 0.15f;
+        }
+        if (lantern && !(greet > 0 && A.wave)) { P.armR = 0.3f; P.elbowR = 0.55f; P.foldR = 0; P.armOutR = 0; }   // the lantern hand stays put
+        // ease toward the target (fast for a flinch); the shadow pass reuses the eased pose
+        if (!shadow) {
+          if (!A.has) { A.cur = P; A.has = true; }
+          else blendPose(A.cur, P, 1 - std::exp(-g_headDt * (flinch > 0 ? 16.0f : 7.0f)));
+        }
+        if (A.has) P = A.cur;
       }
-      else if (dance) { it.pose.armL = 2.4f - std::sin(E.clock * 7 + r.id) * 0.4f; it.pose.armR = 2.4f - std::sin(E.clock * 7 + r.id + 1) * 0.4f; it.pose.walk = std::max(it.pose.walk, 0.3f); it.pose.speed = -1; it.pose.walkPhase = E.clock * 6 + r.id; }
-      else if (r.speed < 0.1f) { it.pose.armL = it.pose.armR = std::sin(E.clock * 1.6f + r.id) * 0.04f; }
-      if (talking) { float g = 0.22f + std::sin(E.clock * 2.1f + r.id) * 0.1f; if (r.id & 1) it.pose.armR = g, it.pose.elbowR = 0.45f; else it.pose.armL = g, it.pose.elbowL = 0.45f; }  // small, natural hand gesture
       if (r.carry >= 0) {
         // doko basket on the back: both hands hold the shoulder straps at the chest, arms barely swing
         it.pose.armL = it.pose.armR = -0.05f; it.pose.elbowL = it.pose.elbowR = 2.35f; it.pose.armOutL = it.pose.armOutR = -0.28f; it.pose.armSwing = 0.15f;  // fists up at the collarbones on the straps, elbows tucked in
@@ -1046,7 +1181,6 @@ static void fillResidentsInner(bool shadow) {
       it.dist = std::sqrt(dx * dx + dz * dz);
       // after dark everyone out and about carries a hand lantern in the right hand, held a little forward
       if (E.daylight < 0.3f && !chop && !dance && r.carry < 0 && it.dist < 80) {
-        it.pose.armR = 0.3f; it.pose.elbowR = 0.55f;
         if (!shadow && g_heldLanterns.size() < 14) g_heldLanterns.push_back(mh::jointWorld(it.base, it.pose, "hand_r"));
       }
       MH.push_back(it);
@@ -1089,6 +1223,26 @@ static void fillResidentsInner(bool shadow) {
       if (std::getenv("HW_MHBACK")) {  // test: everyone walking, seen from behind
         it.pose.walk = 1; it.pose.speed = 1.3f; it.pose.walkPhase = k * 1.1f; it.pose.headYaw = 0;
         it.base = Mat4::compose({x, world::getTerrainHeight(x, z), z}, Quat::axisAngle({0, 1, 0}, PI), {0.97f, 0.97f, 0.97f});
+      }
+      if (const char* set = std::getenv("HW_MHSET")) {   // v1.3.2 test: the new body language, one pose per villager
+        mh::Pose P; P.breath = E.clock * 1.75f + k; P.breathK = 1;
+        int s = std::atoi(set) * 6 + k;
+        switch (s) {
+          case 6: namaste(P); break;
+          case 7: armsCrossed(P); P.shift = 0.6f; break;
+          case 8: handsOnHips(P); P.shift = -0.6f; break;
+          case 9: P.squat = 0.85f; P.armL = P.armR = 0.9f; P.elbowL = P.elbowR = 0.45f; P.foldL = P.foldR = 0.3f; break;   // warming hands
+          case 10: handsBehind(P); P.lean = 0.2f; P.walk = 1; P.speed = 1.0f; P.walkPhase = 1.2f; break;               // elder walking
+          case 11: P.armL = P.armR = 2.6f; P.elbowL = P.elbowR = 0.9f; P.twist = -0.35f; P.lean = -0.07f; P.foldL = P.foldR = -0.15f; P.armOutL = P.armOutR = -0.1f; break;   // axe wound up
+          case 12: P.armL = P.armR = 0.2f; P.elbowL = P.elbowR = 0.2f; P.twist = 0.15f; P.lean = 0.4f; P.knee = 0.2f; P.foldL = P.foldR = -0.15f; P.armOutL = P.armOutR = -0.1f; break;   // axe strike
+          case 13: P.squat = 0.85f; P.armR = 1.25f; P.elbowR = 0.3f; P.armL = 0.55f; P.elbowL = 0.85f; P.headPitch = 0.35f; break;   // picking herbs
+          case 14: P.walk = 0.35f; P.speed = -1; P.walkPhase = 0.7f; P.armOutL = P.armOutR = 0.8f; P.armL = P.armR = 0.15f; P.elbowL = P.elbowR = 0.35f; P.knee = 0.2f; P.twist = 0.1f; P.headRoll = 0.07f; break;   // Nati
+          case 15: P.armR = 0.5f; P.elbowR = 1.1f; P.foldR = 0.2f; P.armL = 0.35f; P.elbowL = 0.7f; P.shift = 0.4f; break;   // talking
+          case 16: P.shrug = 1; P.armL = P.armR = 1.1f; P.elbowL = P.elbowR = 1.9f; P.foldL = P.foldR = -0.6f; P.lean = -0.08f; P.headPitch = 0.25f; P.knee = 0.15f; break;   // flinch
+          case 17: P.armL = P.armR = 2.9f; P.elbowL = P.elbowR = 0.2f; P.lean = -0.12f; P.headPitch = -0.2f; break;   // stretch
+          default: break;
+        }
+        it.pose = P;
       }
       it.dist = 5;
       it.look.skin = it.look.skin; MH.push_back(it);

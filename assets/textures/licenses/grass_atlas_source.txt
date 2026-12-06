@@ -1,1 +1,1 @@
-grass_atlas.png is built from Poly Haven 'Grass Bermuda 01' (CC0, https://polyhaven.com/a/grass_bermuda_01)
+grass_atlas.png (v1.3.5): painted procedurally by tools/make_grass_atlas.py. No third-party source.

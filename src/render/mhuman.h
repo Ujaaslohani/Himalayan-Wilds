@@ -23,6 +23,15 @@ struct Pose {
   float headYaw = 0, headPitch = 0;
   float lean = 0;                         // forward lean of the spine
   float armSwing = 1;                     // scale of the arm swing while walking (hands busy: lower)
+  // v1.3.2: whole-body controls (all 0 = the plain standing / walking pose)
+  float sit = 0, squat = 0;               // 0..1: sit on a seat ~45 cm high / deep heels-down squat (feet stay planted)
+  float knee = 0;                         // extra bend of both knees (dance dips, bracing)
+  float shift = 0;                        // weight over the left (+) or right (-) leg, -1..1: hip drops, other knee eases
+  float breath = 0, breathK = 0;          // breathing phase (radians) and depth 0..1
+  float shrug = 0;                        // shoulders up 0..1 (cold, rain, a laugh)
+  float twist = 0;                        // upper body turned left (+) / right (-), radians, spread over the spine
+  float headRoll = 0;                     // head tilted toward the left (+) shoulder
+  float foldL = 0;                        // left forearm folded in toward the body (mirror of foldR)
 };
 bool ready();                              // assets loaded (else callers fall back to the old models)
 float height();                            // standing height (m) of the unscaled body

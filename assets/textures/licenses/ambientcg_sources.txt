@@ -1,0 +1,15 @@
+ambientcg_sources.txt (folder: assets/textures/licenses)
+Photo textures from ambientCG (https://ambientcg.com), CC0 1.0 public domain. Resized to 1024 px and brightness-matched.
+  ground_trail.jpg      Ground081    granite grit trail
+  ground_scree.jpg      Ground108    scree
+  ground_dirt.jpg       Ground110    rocky soil
+  ground_mud.jpg        Ground037    wet meadow ground
+  ground_gravel.jpg     Gravel040    lake and river shore gravel, stony beds
+  ground_alpine.jpg     Ground030    granite slab ground
+  ground_snow.jpg       Snow010A     wind-crusted snow
+  ground_snowpatch.jpg  Snow015      thin snow with grass showing
+  litter.jpg            ScatteredLeaves009  forest litter
+  rock_a_col.jpg / rock_a_nrm.jpg   Rock051  granite with lichen (cliffs, boulders)
+  rock_b_col.jpg        Rock030      dark rock (boulders)
+  rock_c_col.jpg        Rock063      mossy rock (boulders)
+  rock_d_col.jpg        Rock020      dark streaked cliff faces

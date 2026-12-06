@@ -1,3 +1,4 @@
+// grass.cpp (folder: src/render)
 #include "../game/engine.h"
 #include <cstdlib>
 #include <cstdio>
@@ -20,6 +21,8 @@
 #include "../platform/platform.h"
 #include "../game/season.h"
 #include <vector>
+#include <cstring>
+#include <cstdio>
 #include <cstdint>
 #include <algorithm>
 #include <unordered_map>
@@ -31,6 +34,9 @@ namespace {
 
 const char* GRASS_VS = R"(
 layout(location=0) in vec2 a_pos;
+layout(location=1) in vec4 a_m;    // v1.3.12: 3D clump mesh: local position (height 1) + across-blade -1..1
+layout(location=2) in vec4 a_mn;   //          blade normal + per-blade random
+uniform float u_mesh;              // 1: this ring draws real 3D blade clumps (tools/make_grass_clump.py)
 layout(location=6) in vec4 a_b0;
 layout(location=7) in vec4 a_b1;
 uniform sampler2D u_bake;
@@ -87,7 +93,7 @@ void main(){
   // Poly Haven grass_bermuda_01 cards (4x4 atlas of whole plants): every ring draws camera-facing plant cards,
   // so one 4-triangle card shows a full photo plant instead of one blade
   bool tblade = false;
-  bool card = u_texOn > 0.5 && u_tuft < 0.5;
+  bool card = (u_texOn > 0.5 || u_mesh > 0.5) && u_tuft < 0.5;
   if (u_tuft > 0.5) {
     // three crossed blades per tuft, each its own angle, height and outward lean
     float k = float((gl_VertexID - 21) / 3);
@@ -97,11 +103,19 @@ void main(){
     H *= 0.75 + 0.5 * fract(h.x * 3.9 + k * 0.61);
   }
   if (tblade) W = H * 0.125 * 1.7 * (0.4 + 0.6 * grow) + 0.004;  // keep the atlas slot's 1:8 shape (slightly widened so blades read at distance)
+  float qx = a_pos.x;
+  float qi = floor((qx + 0.5) / 4.0 + 0.01);   // card 0, 1, 2
+  bool qB = qi > 0.5;
+  qx -= qi * 4.0;
   if (card) {
-    vec2 vd = normalize(p - u_camPos.xz + vec2(1e-4));
-    side = vec2(-vd.y, vd.x);
-    H *= 1.1 * mix(0.8, 1.2, h.z);
-    W = H;  // square atlas cells
+    // v1.3.6: two cards crossed at right angles, fixed in the world (each clump its own heading): full from every side,
+    // an X-shaped tuft from above instead of cards fanning out around the viewer
+    // v1.3.7: three cards 60 degrees apart, each leaning out its own way: a fountain-shaped tuft with volume from above
+    float ca = qi * 1.0472 + 0.3 * fract(h.w * 7.3);
+    side = vec2(side.x * cos(ca) - side.y * sin(ca), side.x * sin(ca) + side.y * cos(ca));
+    face = vec2(-side.y, side.x) * (mod(qi, 2.0) < 0.5 ? 1.0 : -1.0);
+    H *= 1.05 * mix(0.8, 1.2, h.z);
+    W = H * 0.9;
   }
   float taper = u_texOn > 0.5 && u_tuft < 0.5 ? 0.0 : 0.85;
   float t = a_pos.y;
@@ -113,11 +127,11 @@ void main(){
   wave = max(wave, swell * swell * 0.7);
   gust *= 0.55 + 1.1 * wave;
   float sway = (0.35 + 0.65 * sin(u_windT * 2.3 + p.x * 0.35 + p.y * 0.27 + h.w * 6.0)) * gust;
-  vec2 lean = face * (0.15 + 0.25 * fract(h.y * 9.1)) + u_windDir * sway * 0.55;
+  vec2 lean = face * (card ? 0.06 + 0.1 * fract(h.y * 9.1 + qi * 0.3) : 0.15 + 0.25 * fract(h.y * 9.1)) + u_windDir * sway * 0.55;
   // bend away from the player
   vec2 away = p - u_camPos.xz;
   float pd = length(away);
-  if (pd < 1.3 && abs(u_camPos.y - 1.7 - base) < 1.5) lean += away / max(pd, 0.05) * (1.0 - pd / 1.3) * 1.4;
+  if (pd < 1.3 && abs(u_camPos.y - 1.7 - base) < 1.5) lean += away / max(pd, 0.05) * (1.0 - pd / 1.3) * (card ? 0.35 : 1.4);   // v1.3.7: photo clumps part gently instead of lying flat (they read as flat pictures from above)
   // flattened where animals and villagers walk
   for (int i = 0; i < 8; i++) {
     if (u_tramp[i].z <= 0.0) break;
@@ -125,8 +139,23 @@ void main(){
     float ad = length(aw);
     if (ad < u_tramp[i].z) lean += aw / max(ad, 0.05) * (1.0 - ad / u_tramp[i].z) * 1.6;
   }
-  vec2 xz = p + side * a_pos.x * W * (1.0 - t * taper) + lean * H * t * t;
+  vec2 xz = p + side * qx * W * (1.0 - t * taper) + lean * H * t * t;
   float y = base + H * t * (1.0 - 0.18 * t * length(lean));
+  vec3 mN = vec3(0.0, 1.0, 0.0);
+  if (u_mesh > 0.5) {
+    // v1.3.12: real blades. Each clump is the same 26-blade mesh, turned, scaled and leaning its own way; past ~5 m
+    // a share of the blades folds away (each blade by its own random, so the tuft thins evenly, never pops)
+    float Hm = H * mix(0.75, 1.15, h.z);
+    float keep = 1.0 - smoothstep(mix(u_ring.y, u_ring.z, 0.45), u_ring.z, d) * 0.5;   // v1.3.13: each mesh ring thins in its outer half
+    if (a_mn.w > keep) Hm = 0.0;
+    t = clamp(a_m.y, 0.0, 1.0);
+    vec2 lp = vec2(a_m.x * side.x - a_m.z * side.y, a_m.x * side.y + a_m.z * side.x);
+    vec2 bl = lean * (0.6 + 0.8 * a_mn.w);
+    xz = p + lp * Hm * mix(1.3, 1.7, h.y) + bl * Hm * t * t;
+    y = base + Hm * t * (1.0 - 0.25 * t * length(bl));
+    vec2 ln = vec2(a_mn.x * side.x - a_mn.z * side.y, a_mn.x * side.y + a_mn.z * side.x);
+    mN = normalize(vec3(ln.x, a_mn.y, ln.y));
+  }
   vec3 wpos = vec3(xz.x, y, xz.y);
   vec4 vp = u_view * vec4(wpos, 1.0);
   vec2 g = (p - u_grid.xx) / u_grid.y;
@@ -145,9 +174,18 @@ void main(){
   float drift = vnoise(p * 0.011 + 9.1);   // valley-scale drifts: golden and deep green fields, read from a hill
   tip *= mix(vec3(0.86, 0.97, 0.82), vec3(1.12, 1.05, 0.8), smoothstep(0.3, 0.7, drift)) ;
   tip = mix(tip, tip * vec3(1.12, 0.96, 0.78), smoothstep(0.55, 0.8, clump));
-  float dryTip = step(0.82, fract(h.x * 13.1 + h.y * 5.3)) * smoothstep(0.7, 1.0, t);
-  tip = mix(tip, vec3(0.6, 0.52, 0.28) * (gc.g * 4.0 + 0.3), dryTip * 0.6);
-  vec3 alb = mix(gc * 0.62, tip, smoothstep(0.0, 1.0, t)) * (0.85 + 0.3 * h.z) * mix(0.9, 1.08, clump);
+  {  // v1.2: low shrub patches (bilberry / alpine heath) break up the meadow: dark olive in summer, rust-red in autumn
+    float shrub = smoothstep(0.7, 0.84, vnoise(p * 0.09 + 17.3)) * (1.0 - u_snow);
+    tip = mix(tip, mix(vec3(0.3, 0.34, 0.15), vec3(0.58, 0.2, 0.09), u_autumn) * (gc.g * 2.5 + 0.55), shrub * 0.65);
+  }
+  // v1.3: tufts like real mountain grass: green at the base, straw-gold upper blades. How many blades in a tuft have
+  // turned varies from clump to clump (a few in lush hollows, most of them on dry knolls); gone under snow
+  float goldK = mix(0.2, 0.7, smoothstep(0.3, 0.75, clump * 0.6 + patchN * 0.4)) * (1.0 - u_snow);
+  float dryTip = step(1.0 - goldK, fract(h.x * 13.1 + h.y * 5.3)) * smoothstep(0.3, 0.9, t);
+  tip = mix(tip, vec3(0.8, 0.64, 0.3) * (gc.g * 3.0 + 0.5), dryTip * 0.88);
+  if (card) tip = mix(gc * 1.02, tip, 0.25);   // v1.3.7: photo grass carries its own tip colour: keep the shader's light/gold tips faint
+  // v1.3.8: photo clumps start in the ground colour and keep it over the lower half: they grow out of the terrain
+  vec3 alb = mix(gc * (card ? 1.0 : 0.62), tip, smoothstep(0.0, 1.0, card ? t * t : t)) * (0.85 + 0.3 * h.z) * mix(0.9, 1.08, clump);
   alb *= 1.0 + 0.3 * wave * t * u_windS;  // silvery sheen on the bent crest of each wave
   alb = mix(gc * 0.9, alb, smoothstep(0.0, 0.6, ringK) * (0.4 + 0.6 * emerge));
   // far clumps: a few pixels each, so their dark bases and texture streaks read as black speckles on the hills.
@@ -155,9 +193,17 @@ void main(){
   float farK = u_blade.w > 1.5 ? smoothstep(28.0, 90.0, d) : 0.0;
   alb = mix(alb, gc * vec3(1.12, 1.15, 1.0), farK * 0.7);  // fade into the ground colour at the ring edge
   vec3 n = normalize(vec3(0.0, 1.0, 0.0) + (u_sunDir.xyz * vec3(1.0, 0.0, 1.0)) * 0.35);
+  vec3 Vw = normalize(u_camPos - wpos);
+  if (u_mesh > 0.5) {
+    if (dot(mN, Vw) < 0.0) mN = -mN;                      // the side we see
+    n = normalize(mN * 0.45 + vec3(0.0, 1.0, 0.0));       // mostly sky-facing: blades in a meadow are lit as a canopy, the blade normal only adds relief
+    alb *= vec3(0.77, 0.87, 0.7) * mix(0.85, 1.15, a_mn.w) * mix(vec3(1.0), vec3(1.08, 1.04, 0.86), step(0.82, a_mn.w));   // blade-to-blade variation, a few dry ones
+    alb *= mix(0.72, 1.0, smoothstep(0.0, 0.5, t));      // self-shade deep in the tuft
+  }
   float sh = u_blade.w > 1.5 ? envLight(vec3(p.x, base, p.y)) : shadowAt(t > 0.5 ? wpos : vec3(p.x, base + 0.3, p.y), vec3(0.0, 1.0, 0.0));  // outer rings skip the shadow map
   sh *= canopyDapple(vec3(p.x, base, p.y), g_envVis);   // v0.9.89: grass under a closed canopy is shaded too
   vec3 litG = lambert(alb, n, sh) * (0.7 + 0.3 * t);
+  if (u_mesh > 0.5) litG += alb * u_sunCol.rgb * pow(max(dot(-Vw, u_sunDir.xyz), 0.0), 3.0) * 0.55 * sh * t;   // sun shining through thin blades
   {  // v1.1.10: morning dew: drops on the blade tips glint when you look towards the low sun
     float dew = smoothstep(0.15, 0.55, u_sunDir.x) * (1.0 - smoothstep(0.25, 0.55, u_sunDir.y)) * (1.0 - u_snow) * (1.0 - u_rain) * (1.0 - smoothstep(5.0, 12.0, -vp.z));
     if (dew > 0.01) {
@@ -170,8 +216,9 @@ void main(){
   v_col = c;
   if (u_tuft > 1.5) v_col = vec3(1.0, 0.0, 0.0);
   v_fog = vec4(fogTint(wpos), fogGround(wpos, -vp.z));
-  if (tblade) v_uv = vec3((floor(h.x * 8.0) + a_pos.x + 0.5) / 16.0, 1.0 - t, 0.0);
-  else if (card && u_tuft < 0.5) { float k = floor(h.y * 15.999); v_uv = vec3((mod(k, 4.0) + a_pos.x + 0.5) * 0.25, (floor(k / 4.0) + 1.0 - t) * 0.25, 1.0 - 0.8 * farK); }
+  if (u_mesh > 0.5) v_uv = vec3(0.0);
+  else if (tblade) v_uv = vec3((floor(h.x * 8.0) + a_pos.x + 0.5) / 16.0, 1.0 - t, 0.0);
+  else if (card && u_tuft < 0.5) { float k = floor(h.y * 15.999); k = mod(k + qi * 5.0, 16.0); v_uv = vec3((mod(k, 4.0) + qx * (mod(qi, 2.0) > 0.5 ? -1.0 : 1.0) + 0.5) * 0.25, (floor(k / 4.0) + 1.0 - t) * 0.25, 1.0 - 0.8 * farK); }
   else v_uv = vec3(0.0);
   gl_Position = u_proj * vp;
 }
@@ -193,7 +240,7 @@ void main(){
     // sharpened alpha test: thin blades stay solid in the mip levels instead of dissolving at distance
     float a = (tx.a - 0.4) / max(fwidth(tx.a), 1e-4) + 0.5;
     if (a < 0.5) discard;
-    c *= mix(vec3(1.0), clamp(tx.rgb / u_texAvg, 0.35, 1.9), v_uv.z > 0.0 ? v_uv.z : 1.0);  // real blade streaks and brown tips on top of the season colour
+    c *= mix(vec3(1.0), clamp(tx.rgb / u_texAvg, 0.55, 1.45), (v_uv.z > 0.0 ? v_uv.z : 1.0) * mix(0.45, 1.0, smoothstep(0.0, 0.6, 1.0 - fract(v_uv.y * 4.0))));   // v1.3.8: softer streaks, faint near the root  // real blade streaks and brown tips on top of the season colour
   }
   fragColor = vec4(mix(c, v_fog.rgb, v_fog.a), 1.0);
 }
@@ -204,6 +251,8 @@ layout(location=0) in vec2 a_pos;
 uniform sampler2D u_height;
 uniform sampler2D u_density;
 uniform sampler2D u_litterMask;
+uniform vec3 u_blk[48];   // v1.3.4: cleared circles near the camera (homes, temples): no fallen leaves inside
+uniform int u_nBlk;
 uniform vec4 u_grid;
 uniform vec4 u_leaf;
 uniform int u_n;
@@ -218,6 +267,16 @@ float heightAt(vec2 g){
   float a = hAt(c), b = hAt(c + ivec2(1, 0)), cc = hAt(c + ivec2(0, 1)), d = hAt(c + ivec2(1, 1));
   if (f.x + f.y <= 1.0) return a + (b - a) * f.x + (cc - a) * f.y;
   return d + (cc - d) * (1.0 - f.x) + (b - d) * (1.0 - f.y);
+}
+// v1.3: Catmull-Rom bicubic, the same curved surface the near terrain is drawn with (the flat triangles above sit up to
+// ~30 cm above it in hollows, so leaves and flowers placed on them hovered)
+vec4 crw(float t){ float t2 = t * t, t3 = t2 * t; return vec4(-0.5*t3 + t2 - 0.5*t, 1.5*t3 - 2.5*t2 + 1.0, -1.5*t3 + 2.0*t2 + 0.5*t, 0.5*t3 - 0.5*t2); }
+float heightCubic(vec2 g){
+  vec2 i = floor(g); vec2 f = g - i; ivec2 c = ivec2(i) - ivec2(1);
+  vec4 wx = crw(f.x), wz = crw(f.y);
+  float r = 0.0;
+  for (int z = 0; z < 4; z++) r += dot(vec4(hAt(c + ivec2(0, z)), hAt(c + ivec2(1, z)), hAt(c + ivec2(2, z)), hAt(c + ivec2(3, z))), wx) * wz[z];
+  return r;
 }
 vec4 hash4(vec2 p){
   vec4 q = fract(vec4(p.xyxy) * vec4(0.1031, 0.1030, 0.0973, 0.1099));
@@ -237,7 +296,8 @@ void main(){
   vec2 g = (p - u_grid.xx) / u_grid.y;
   float dens = texture(u_density, (g + 0.5) / u_grid.z).r;
   if (h.z > dens * u_leaf.z + 0.15 * u_leaf.z) { kill(); return; }
-  if (texture(u_litterMask, (g + 0.5) / u_grid.z).r < 0.6) { kill(); return; }   // no litter on paths, banks or mountainsides
+  if (texture(u_litterMask, (g + 0.5) / u_grid.z).r < 0.6) { kill(); return; }   // no litter on paths, banks or mountainsides, or away from the trees
+  for (int i = 0; i < u_nBlk; i++) { vec2 dv = p - u_blk[i].xy; if (dot(dv, dv) < u_blk[i].z * u_blk[i].z) { kill(); return; } }
   float fadeK = 1.0 - smoothstep(u_leaf.y * 0.7, u_leaf.y, d);
   if (fract(h.w * 13.7) > fadeK) { kill(); return; }
   vec2 wv = textureLod(u_waterLv, (p + 852.5) * (1.0 / 1705.0), 0.0).rg;
@@ -249,10 +309,10 @@ void main(){
   }
   float ang = h.w * 6.2831853;
   vec2 ax = vec2(cos(ang), sin(ang)), az = vec2(-ax.y, ax.x);
-  float L = mix(0.08, 0.15, fract(h.x * 5.3)) * (1.0 + d * 0.012);
+  float L = mix(0.05, 0.09, fract(h.x * 5.3)) * (1.0 + d * 0.012);   // v1.3.4: 10-18 cm leaves (were up to 30 cm)
   vec2 xz = p + ax * a_pos.x * L * 0.55 + az * a_pos.y * L;
   vec2 gg = (xz - u_grid.xx) / u_grid.y;
-  float y = heightAt(gg) + 0.012 + 0.01 * fract(h.y * 7.1) + 0.012 * a_pos.x * a_pos.x;  // curled edges
+  float y = heightCubic(gg) + 0.012 + 0.01 * fract(h.y * 7.1) + 0.012 * a_pos.x * a_pos.x;  // curled edges
   vec4 cc = u_viewProj * vec4(xz.x, y, xz.y, 1.0);
   v_wpos = vec3(xz.x, y, xz.y);
   vec4 vp = u_view * vec4(v_wpos, 1.0);
@@ -286,6 +346,16 @@ float heightAt(vec2 g){
   if (f.x + f.y <= 1.0) return a + (b - a) * f.x + (cc - a) * f.y;
   return d + (cc - d) * (1.0 - f.x) + (b - d) * (1.0 - f.y);
 }
+// v1.3: Catmull-Rom bicubic, the same curved surface the near terrain is drawn with (the flat triangles above sit up to
+// ~30 cm above it in hollows, so leaves and flowers placed on them hovered)
+vec4 crw(float t){ float t2 = t * t, t3 = t2 * t; return vec4(-0.5*t3 + t2 - 0.5*t, 1.5*t3 - 2.5*t2 + 1.0, -1.5*t3 + 2.0*t2 + 0.5*t, 0.5*t3 - 0.5*t2); }
+float heightCubic(vec2 g){
+  vec2 i = floor(g); vec2 f = g - i; ivec2 c = ivec2(i) - ivec2(1);
+  vec4 wx = crw(f.x), wz = crw(f.y);
+  float r = 0.0;
+  for (int z = 0; z < 4; z++) r += dot(vec4(hAt(c + ivec2(0, z)), hAt(c + ivec2(1, z)), hAt(c + ivec2(2, z)), hAt(c + ivec2(3, z))), wx) * wz[z];
+  return r;
+}
 vec4 hash4(vec2 p){
   vec4 q = fract(vec4(p.xyxy) * vec4(0.1031, 0.1030, 0.0973, 0.1099));
   q += dot(q, q.wzxy + 33.33);
@@ -313,7 +383,7 @@ void main(){
   if (h.z > want) { kill(); return; }
   if (fract(h.w * 13.7) > 1.0 - smoothstep(u_fl.y * 0.6, u_fl.y, d)) { kill(); return; }
   vec2 wv = textureLod(u_waterLv, (p + 852.5) * (1.0 / 1705.0), 0.0).rg;
-  float y0 = heightAt(g);
+  float y0 = heightCubic(g);
   if (wv.g > 0.25) { kill(); return; }  // no flowers standing in lakes or rivers
   vec4 cc = u_viewProj * vec4(p.x, y0 + 0.2, p.y, 1.0);
   if (cc.w < -0.5 || abs(cc.x) > cc.w * 1.1 + 0.5) { kill(); return; }
@@ -425,6 +495,7 @@ void main(){
 )";
 
 GLuint g_vao = 0, g_vbo = 0, g_leafVao = 0, g_leafVbo = 0;
+GLuint g_meshVbo = 0; int g_meshN = 0, g_meshN1 = 0;   // v1.3.12: 3D blade clump; v1.3.13: + mid clump (10 wider blades) after it
 GLuint g_grassTex = 0;
 const bool g_farBlades = std::getenv("HW_FARGRASS") != nullptr;  // HW_FARGRASS=1: old far blade rings back  // assets/textures/grass_atlas.png: 8 real blades + 4 composed clumps (built offline from Foliage001)
 Texture g_density;
@@ -610,7 +681,11 @@ void init() {
                      -0.5f, 0, 0.5f, 0, -0.34f, 0.5f, 0.34f, 0.5f, 0, 1,
                      -0.5f, 0, 0.5f, 0, 0, 1,
                      -0.5f, 0, 0.5f, 0, -0.5f, 0.5f, 0.5f, 0.5f, -0.5f, 1, 0.5f, 1,
-                     -0.5f, 0, 0.5f, 0, 0, 1, -0.5f, 0, 0.5f, 0, 0, 1, -0.5f, 0, 0.5f, 0, 0, 1};  // 7-, 5-, 3-vertex blades, 6-vertex textured strip, 3-blade far tuft (triangles)
+                     -0.5f, 0, 0.5f, 0, 0, 1, -0.5f, 0, 0.5f, 0, 0, 1, -0.5f, 0, 0.5f, 0, 0, 1,  // 7-, 5-, 3-vertex blades, 6-vertex textured strip, 3-blade far tuft (triangles)
+                     // v1.3.6: two crossed cards fixed in the world (x + 4 marks the second card): still 4 triangles a clump
+                     -0.5f, 0, 0.5f, 0, 0.5f, 1, -0.5f, 0, 0.5f, 1, -0.5f, 1,
+                     3.5f, 0, 4.5f, 0, 4.5f, 1, 3.5f, 0, 4.5f, 1, 3.5f, 1,
+                     7.5f, 0, 8.5f, 0, 8.5f, 1, 7.5f, 0, 8.5f, 1, 7.5f, 1};   // v1.3.7: third card (x + 8)
   glGenVertexArrays(1, &g_vao);
   glBindVertexArray(g_vao);
   glGenBuffers(1, &g_vbo);
@@ -639,7 +714,10 @@ void init() {
           ok = rq.d > rq.hw + 7 && world::lakeAt(x, z, 7) < 0 && world::pathDistance(x, z) > 4.5f && world::nearRoute(x, z) > 6.0f &&
                world::mountainFactor(x, z) < 0.15f && world::localSlope(x, z) < 0.45f;
         }
-        m[(size_t)j * GRID_N + i] = ok ? 255 : 0;
+        // v1.3.4: leaves lie where trees stand: none in open meadows and clearings (the shader kills below 0.6, so
+        // forest density from ~0.35 up gets litter, thickening into the woods)
+        float tk = ok ? clampf((world::forestDensity(x, z) - 0.2f) / 0.25f, 0, 1) : 0.0f;
+        m[(size_t)j * GRID_N + i] = (uint8_t)std::lround(tk * 255);
       }
     g_litterMask = uploadTextureR8(m.data(), GRID_N, GRID_N, true);
   }
@@ -652,6 +730,29 @@ void init() {
   glVertexAttribDivisor(6, 1);
   glEnableVertexAttribArray(7);
   glVertexAttribDivisor(7, 1);
+  {   // v1.3.12: the 3D clump mesh (attributes 1-2, per vertex)
+    std::vector<uint8_t> mb;
+    if (FILE* fp = std::fopen(platform::assetPath("models/grass_clump.bin").c_str(), "rb")) { std::fseek(fp, 0, SEEK_END); long sz = std::ftell(fp); std::fseek(fp, 0, SEEK_SET); mb.resize(sz > 0 ? (size_t)sz : 0); if (!mb.empty() && std::fread(mb.data(), 1, mb.size(), fp) != mb.size()) mb.clear(); std::fclose(fp); }
+    if (mb.size() > 4) {
+      int32_t n = 0; std::memcpy(&n, mb.data(), 4);
+      if (n > 0 && mb.size() >= 4 + (size_t)n * 32) {
+        int32_t n1 = 0;
+        size_t o1 = 4 + (size_t)n * 32;
+        if (mb.size() >= o1 + 4) { std::memcpy(&n1, mb.data() + o1, 4); if (n1 < 0 || mb.size() < o1 + 4 + (size_t)n1 * 32) n1 = 0; }
+        std::vector<uint8_t> vb(mb.begin() + 4, mb.begin() + o1);
+        if (n1 > 0) vb.insert(vb.end(), mb.begin() + o1 + 4, mb.begin() + o1 + 4 + (size_t)n1 * 32);
+        glGenBuffers(1, &g_meshVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, g_meshVbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)vb.size(), vb.data(), GL_STATIC_DRAW);
+        g_meshN1 = n1;
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, (void*)0);
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 32, (void*)16);
+        g_meshN = n;
+      }
+    } else std::fprintf(stderr, "grass clump mesh missing: cards only\n");
+  }
   glBindVertexArray(0);
   const float Q[] = {-1, -1, 1, -1, -1, 1, 1, 1};
   glGenVertexArrays(1, &g_leafVao);
@@ -682,8 +783,13 @@ void draw() {
   if (!g_settings.fullMap) RF = std::max(R + 10.0f, std::min(RF, envmap::g_cullQ));  // far blades end where the haze is opaque
   const float cs = g_grassTex ? 1.6f : 1.0f;  // clump cards carry 15-30 blades each: fewer far instances for the same density
   // 3D blades only within ~48 m: beyond that the photo grass on the ground carries the look (Far Cry-style)
-  Ring rings[4] = {
-      {g_grassTex ? 0.26f : 0.17f, 0, clampf(Rn * 0.25f, 22.0f, 26.0f), 6, 0.055f, 0.85f, 1.0f},   // 0.9.73: grass 15% shorter  // dense grass always reaches 22-26 m  // whole-plant cards: ~2.3x fewer near instances
+  // v1.3.12: ring 0 = real 3D blade clumps out to ~10 m; photo cards from there
+  const float RM = g_meshN ? 9.0f : 0.0f;
+  Ring rings[5] = {
+      {0.24f, 0, std::max(RM, 0.1f), 3, 0.055f, 0.95f, 1.0f},
+      // v1.3.13: with the mid clump this ring is 3D blades too (10 wider blades per clump): no switch to flat cards at 9 m
+      g_meshN1 ? Ring{0.30f, RM, clampf(Rn * 0.25f, 22.0f, 26.0f), 6, 0.055f, 0.95f, 1.0f}
+               : Ring{g_grassTex ? 0.26f : 0.17f, RM, clampf(Rn * 0.25f, 22.0f, 26.0f), 6, 0.055f, 0.85f, 1.0f},   // 0.9.73: grass 15% shorter  // dense grass always reaches 22-26 m  // whole-plant cards: ~2.3x fewer near instances
       // outer edge: a long 22 m thinning band ending under the haze, so the edge of the 3D grass never reads as a line
       // of blades appearing in front of the player
       // bigger clumps: 4.9x fewer per m2 than the near ring, so each covers ~2x the area and the ground doesn't
@@ -705,7 +811,7 @@ void draw() {
   glBindTexture(GL_TEXTURE_2D, forest::rockMaskTexture());
   glActiveTexture(GL_TEXTURE0);
   s.set1f("u_texOn", g_grassTex ? 1.0f : 0.0f);
-  s.set3f("u_texAvg", 0.303f, 0.333f, 0.168f);  // mean colour of the atlas (from the offline build)
+  s.set3f("u_texAvg", 0.515f, 0.627f, 0.255f);  // v1.3.14: another ~11% darker (asked again)  // mean colour of the atlas (tools/make_grass_atlas.py prints it)
   glActiveTexture(GL_TEXTURE5);
   glBindTexture(GL_TEXTURE_2D, g_grassTex);
   s.set4f("u_grid", GRID_MIN, GRID_STEP, (float)GRID_N, 0);
@@ -718,21 +824,27 @@ void draw() {
   g_frame++;
   const Camera& cam = render::cam;
   float snowK = 1.0f - 0.75f * season.snow;
-  for (int ri = 0; ri < 4; ri++) {
-    if (ri >= 3 && !g_farBlades) continue;
+  for (int ri = 0; ri < 5; ri++) {
+    if (ri >= 4 && !g_farBlades) continue;
+    if (ri == 0 && !g_meshN) continue;
     const Ring& r = rings[ri];
+    const int rl = std::max(0, ri - 1);   // the ring's old index (shader rules: >1.5 = outer rings)
+    const bool meshRing = ri == 0 || (ri == 1 && g_meshN1 > 0);
+    s.set1f("u_mesh", meshRing ? 1.0f : 0.0f);
     // far ring draws the same photo clumps as the near rings (sparser): plain triangle tufts there changed style at
     // the hand-over and the player saw grass "turn into" proper grass. HW_TUFTS=1 brings the triangle tufts back.
     static const bool useTufts = std::getenv("HW_TUFTS") != nullptr;
-    const bool tuft = ri == 2 && !g_farBlades && (useTufts || !g_grassTex);
+    const bool tuft = ri == 3 && !g_farBlades && (useTufts || !g_grassTex);
     static const bool tuftDbg = std::getenv("HW_TUFTDBG") != nullptr;
     s.set1f("u_tuft", tuft ? (tuftDbg ? 2.0f : 1.0f) : 0.0f);
-    s.set1f("u_texOn", g_grassTex && !tuft ? 1.0f : 0.0f);
+    s.set1f("u_texOn", g_grassTex && !tuft && !meshRing ? 1.0f : 0.0f);
     s.set4f("u_ring", r.spacing, r.rIn, r.rOut, r.fade);
     s.set1f("u_ringIn", tuft ? 14.0f : ri > 0 ? rings[ri - 1].fade : r.fade);
-    s.set4f("u_blade", r.width, r.height, r.density * snowK, (float)ri);
-    if (ri > 0) { float z[32] = {}; glUniform4fv(s.loc("u_tramp"), 8, z); }  // far rings: no per-blade trample loop
-    if (ri == 0) {
+    // v1.3.16: full height again (v1.3.14 cut it to 0.65: the vanishing plants turned out not to be the grass)
+    const float GH = 1.0f;
+    s.set4f("u_blade", r.width, r.height * GH, r.density * snowK, (float)rl);
+    if (ri > 1) { float z[32] = {}; glUniform4fv(s.loc("u_tramp"), 8, z); }  // far rings: no per-blade trample loop
+    if (ri <= 1) {
       float tr[24 * 3] = {};
       const Vec3& cp = render::cam.pos;
       // v1.1.16: you push the grass aside too, and it rises again slowly behind you (a short trail of
@@ -784,25 +896,28 @@ void draw() {
         float h0 = bit->second.first, h1 = bit->second.second;
         if (!cam.box({x0, h0 - 4, z0}, {x1, h1 + 6, z1})) continue;
         // urgent: inner ring tiles whose nearest point is well inside the dense grass
-        bool urgent = ri <= 1 && nx * nx + nz * nz < (ri == 0 ? 18.0f * 18.0f : 30.0f * 30.0f);
+        bool urgent = ri <= 2 && nx * nx + nz * nz < (ri <= 1 ? 18.0f * 18.0f : 30.0f * 30.0f);
         GTile* tp = tileFor(ri, r.spacing, tx, tz, false, urgent);
         if (!tp || tp->n <= 0) continue;
         GTile& t = *tp;
         glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
         glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, 32, (void*)0);
         glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, 32, (void*)16);
-        if (tuft) glDrawArraysInstanced(GL_TRIANGLES, 21, 9, t.n);
-        else if (g_grassTex) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 15, 6, t.n);  // textured strip (blade or clump card)
+        if (ri == 0) glDrawArraysInstanced(GL_TRIANGLES, 0, g_meshN, t.n);
+        else if (meshRing) glDrawArraysInstanced(GL_TRIANGLES, g_meshN, g_meshN1, t.n);
+        else if (tuft) glDrawArraysInstanced(GL_TRIANGLES, 21, 9, t.n);
+        else if (g_grassTex) glDrawArraysInstanced(GL_TRIANGLES, 30, 18, t.n);  // v1.3.7: three leaning clump cards (were one card turned to the camera: a starburst seen from above)
         else glDrawArraysInstanced(GL_TRIANGLE_STRIP, ri == 0 ? 0 : 7, ri == 0 ? 7 : 5, t.n);  // all outer rings: tapered 5-vertex blades (3-vertex read as flat triangles)
         gfx::drawCalls++;
         g_lastBlades += t.n;
       }
   }
   g_syncBuilds = 0;
-  for (int ri = 0; ri < 4; ri++) {
-    if (ri >= 3 && !g_farBlades) continue;
+  for (int ri = 0; ri < 5; ri++) {
+    if (ri >= 4 && !g_farBlades) continue;
+    if (ri == 0 && !g_meshN) continue;
     const Ring& r = rings[ri];
-    float ts = GT * r.spacing, R2 = r.rOut + ts * (ri <= 1 ? 2.0f : 1.0f);  // near rings: two tiles of margin (sprinting)
+    float ts = GT * r.spacing, R2 = r.rOut + ts * (ri <= 2 ? 2.0f : 1.0f);  // near rings: two tiles of margin (sprinting)
     int tx0 = (int)std::floor((cam.pos.x - R2) / ts), tx1 = (int)std::floor((cam.pos.x + R2) / ts);
     int tz0 = (int)std::floor((cam.pos.z - R2) / ts), tz1 = (int)std::floor((cam.pos.z + R2) / ts);
     for (int tz = tz0; tz <= tz1; tz++)
@@ -835,7 +950,7 @@ void draw() {
     gfx::drawCalls++;
     glBindVertexArray(0);
   }
-  if (amt > 0.03f && !std::getenv("HW_NOLITTER")) {
+  if (false && amt > 0.03f) {   // v1.3.8: fallen-leaf litter cards removed (they read as loose paper scraps over everything)
     Shader& l = render::program("leaflitter", LEAF_VS, LEAF_FS);
     l.set1i("u_height", 1);
     l.set1i("u_density", 3);
@@ -849,6 +964,17 @@ void draw() {
     int n = (int)std::ceil(2 * RL / sp) + 2;
     l.set4f("u_leaf", sp, RL, amt * 0.75f, 0);
     l.set1f("u_leafAut", autK);
+    {   // v1.3.4: the cleared circles within reach of the litter (nearest first, up to 48), a little wider than the clearing
+      float bl[48 * 3]; int nb = 0;
+      const Vec3& cp = render::cam.pos;
+      for (const auto& b : forest::blockers()) {
+        if (nb >= 48) break;
+        if (hypot2(b.x - cp.x, b.z - cp.z) > RL + b.r + 3) continue;
+        bl[nb * 3] = b.x; bl[nb * 3 + 1] = b.z; bl[nb * 3 + 2] = b.r + 1.5f; nb++;
+      }
+      glUniform3fv(glGetUniformLocation(l.prog, "u_blk"), 48, bl);
+      l.set1i("u_nBlk", nb);
+    }
     l.set1i("u_n", n);
     glBindVertexArray(g_leafVao);
     glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, n * n);

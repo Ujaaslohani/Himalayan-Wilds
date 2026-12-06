@@ -1,3 +1,4 @@
+// render.cpp (folder: src/render)
 #include <cstdlib>
 #include "../assets/assets.h"
 #include <cstdint>
@@ -105,6 +106,7 @@ void init() {
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, nullptr);
   glBindVertexArray(0);
   std::memset(&frame, 0, sizeof frame);
+  frame.taa[2] = 2.0f;  // surface detail: high until the first frame sets it
   fbmTexture();  // bake the cloud noise up front (a few ms), not on the first sky frame
 }
 
@@ -190,7 +192,7 @@ Shader& object(VFmt fmt, InstMode inst, SeasonKind kind, int flags) {
     sh->set1i("u_ptexN", 9);
     sh->set1i("u_ptexW", 10);
     sh->set1i("u_shadowPrev", 11);
-    sh->set1i("u_envMap", 13); sh->set1i("u_horA", 14); sh->set1i("u_horB", 15); sh->set1i("u_detailMap", 16); sh->set1i("u_rockB", 17); sh->set1i("u_rockC", 18); sh->set1i("u_litter", 19); sh->set1i("u_ground", 20); sh->set1i("u_waterLv", 21);
+    sh->set1i("u_envMap", 13); sh->set1i("u_horA", 14); sh->set1i("u_horB", 15); sh->set1i("u_detailMap", 16); sh->set1i("u_rockB", 17); sh->set1i("u_rockC", 18); sh->set1i("u_litter", 19); sh->set1i("u_ground", 20); sh->set1i("u_waterLv", 21); sh->set1i("u_rockD", 41); sh->set1i("u_groundH", 40); sh->set1f("u_pom", std::getenv("HW_NOPOM") ? 0.0f : 1.0f);
     s = sh.get();
     g_objects[key] = std::move(sh);
   } else s = it->second.get();
@@ -244,7 +246,7 @@ Shader& program(const std::string& name, const char* vs, const char* fs, const s
   sh->set1i("u_ptexN", 9);
   sh->set1i("u_ptexW", 10);
   sh->set1i("u_shadowPrev", 11);
-  sh->set1i("u_envMap", 13); sh->set1i("u_horA", 14); sh->set1i("u_horB", 15); sh->set1i("u_detailMap", 16); sh->set1i("u_rockB", 17); sh->set1i("u_rockC", 18); sh->set1i("u_litter", 19); sh->set1i("u_ground", 20); sh->set1i("u_waterLv", 21);
+  sh->set1i("u_envMap", 13); sh->set1i("u_horA", 14); sh->set1i("u_horB", 15); sh->set1i("u_detailMap", 16); sh->set1i("u_rockB", 17); sh->set1i("u_rockC", 18); sh->set1i("u_litter", 19); sh->set1i("u_ground", 20); sh->set1i("u_waterLv", 21); sh->set1i("u_rockD", 41); sh->set1i("u_groundH", 40); sh->set1f("u_pom", std::getenv("HW_NOPOM") ? 0.0f : 1.0f);
   Shader& r = *sh;
   g_programs[name] = std::move(sh);
   return r;
@@ -357,8 +359,8 @@ void endShadowPass() {
 }
 
 static GLuint g_ptexA = 0, g_ptexN = 0, g_ptexW = 0;
-static GLuint g_rockB = 0, g_rockC = 0, g_litter = 0;
-static GLuint g_groundArr = 0;  // photo ground layers: 0 forest floor, 1 mud, 2 trail, 3 dirt, 4 scree, 5 leaf litter, 6 moss, 7-9 grass (lush, dry, meadow)  // extra photo materials (Rock030, Rock060, forest-floor litter)
+static GLuint g_rockB = 0, g_rockC = 0, g_rockD = 0, g_litter = 0, g_groundH = 0;
+static GLuint g_groundArr = 0;  // photo ground layers: 0 forest floor, 1 wet meadow, 2 trail, 3 dirt, 4 scree, 5 leaf litter, 6 moss, 7-9 grass (lush, dry, meadow), 10 shore gravel, 11 granite slab ground, 12 snow, 13 thin snow  // extra photo materials (Rock030, Rock060, forest-floor litter)
 static const char* PT_VS = "out vec2 v_uv;\nvoid main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); v_uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
 // Expensive, tileable rock generator: fractured plates (periodic Voronoi), domain-warped fbm, ridged erosion, strata, lichen.
 static const char* PT_GEN = R"(in vec2 v_uv;
@@ -559,16 +561,18 @@ static void ptexEnsure() {
       if (gfx::maxAniso() > 1.0f) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, std::min(4.0f, gfx::maxAniso()));
     };
     load("textures/rock_b_col.jpg", 0.88f, g_rockB);  // photo is ~40% as bright as rock A: lift to ~75% of it (still the darker rock)
-    load("textures/rock_c_col.jpg", 0.78f, g_rockC);
+    load("textures/rock_c_col.jpg", 1.05f, g_rockC);  // ambientCG Rock063: lichen and moss
+    load("textures/rock_d_col.jpg", 0.8f, g_rockD);   // ambientCG Rock020: dark streaked cliff rock
     load("textures/litter.jpg", 1.0f, g_litter);
     {
-      // ground photos (Poly Haven CC0 + ScatteredLeaves001) in one texture array: one sampler for the terrain shader
+      // ground photos (Poly Haven + ambientCG, all CC0) in one texture array: one sampler for the terrain shader
       struct L { const char* f; float k; };
-      const int NL = 10;
+      const int NL = 14;
       const L layers[NL] = {{"textures/ground_forest.jpg", 1.0f}, {"textures/ground_mud.jpg", 0.95f}, {"textures/ground_trail.jpg", 0.85f},
                             {"textures/ground_dirt.jpg", 0.68f}, {"textures/ground_scree.jpg", 1.0f}, {"textures/litter.jpg", 1.0f},
                             {"textures/ground_moss.jpg", 1.0f}, {"textures/ground_grass_lush.jpg", 1.0f}, {"textures/ground_grass_dry.jpg", 1.0f},
-                            {"textures/ground_grass_meadow.jpg", 1.0f}};
+                            {"textures/ground_grass_meadow.jpg", 1.0f}, {"textures/ground_gravel.jpg", 1.0f}, {"textures/ground_alpine.jpg", 1.0f},
+                            {"textures/ground_snow.jpg", 1.0f}, {"textures/ground_snowpatch.jpg", 1.0f}};
       const int GS = 1024;
       std::vector<uint8_t> all((size_t)GS * GS * 4 * NL, 128);
       bool any = false;
@@ -595,8 +599,36 @@ static void ptexEnsure() {
         gfx::addBufferBytes((long long)GS * GS * NL * (gfx::hasS3TC() ? 1 : 8) / 2 * 4 / 3);
       }
     }
+    {
+      // v1.3 parallax height maps (assets/textures/height, made by tools/make_heights.py): one R8 array, the 14 ground
+      // layers in the photo array's order, then rock A-D. 512 px is plenty: the ground cache is ~1.3 cm per texel
+      static const char* HN[18] = {"ground_forest", "ground_mud", "ground_trail", "ground_dirt", "ground_scree", "litter", "ground_moss",
+                                   "ground_grass_lush", "ground_grass_dry", "ground_grass_meadow", "ground_gravel", "ground_alpine",
+                                   "ground_snow", "ground_snowpatch", "rock_a", "rock_b", "rock_c", "rock_d"};
+      const int HS = 512, HL = 18;
+      std::vector<uint8_t> hall((size_t)HS * HS * HL, 255);
+      for (int i = 0; i < HL; i++) {
+        int w = 0, h = 0;
+        std::vector<uint8_t> px = assets::loadImageRGBA((std::string("textures/height/") + HN[i] + "_h.jpg").c_str(), w, h);
+        if (px.empty() || w != HS || h != HS) continue;
+        for (size_t k = 0; k < (size_t)HS * HS; k++) hall[(size_t)i * HS * HS + k] = px[k * 4];
+      }
+      glGenTextures(1, &g_groundH);
+      glBindTexture(GL_TEXTURE_2D_ARRAY, g_groundH);
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_R8, HS, HS, HL, 0, GL_RED, GL_UNSIGNED_BYTE, hall.data());
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+      glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+      glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+      glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+      glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      gfx::addBufferBytes((long long)HS * HS * HL * 4 / 3);
+    }
     if (!g_rockB) g_rockB = g_ptexA;
     if (!g_rockC) g_rockC = g_ptexA;
+    if (!g_rockD) g_rockD = g_ptexA;
   }
   if (std::getenv("HW_DBGTEX")) {
     std::vector<uint8_t> px((size_t)N * N * 4);
@@ -610,6 +642,9 @@ static void ptexEnsure() {
   glViewport(vp[0], vp[1], vp[2], vp[3]);
   glEnable(GL_DEPTH_TEST);
 }
+
+GLuint rockDTexture() { return g_rockD; }
+GLuint groundHeightTexture() { return g_groundH; }
 
 GLuint fbmTexture() {
   static GLuint tex = 0;
@@ -682,6 +717,10 @@ void bindShadow() {
   glBindTexture(GL_TEXTURE_2D, g_litter);
   glActiveTexture(GL_TEXTURE20);
   glBindTexture(GL_TEXTURE_2D_ARRAY, g_groundArr);
+  glActiveTexture(GL_TEXTURE0 + 41);   // units past 31: nothing else in the game binds there (25-29 are the ground caches)
+  glBindTexture(GL_TEXTURE_2D, g_rockD);
+  glActiveTexture(GL_TEXTURE0 + 40);
+  glBindTexture(GL_TEXTURE_2D_ARRAY, g_groundH);
   glActiveTexture(GL_TEXTURE7);
   glBindTexture(GL_TEXTURE_2D, g_shadowTex);
   glActiveTexture(GL_TEXTURE0);

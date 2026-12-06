@@ -4,6 +4,7 @@
 #include "../core/noise.h"
 #include <thread>
 #include <functional>
+#include <cstdlib>
 #include <cstdio>
 
 namespace world {
@@ -1381,6 +1382,40 @@ void generate() {
     }
   }
   g_colors.assign((size_t)GRID_N * GRID_N, 0);
+  if (const char* tp = std::getenv("HW_TT")) {   // test hook: stamp an external heightmap (512x512 float32) into the valley
+    std::vector<float> T((size_t)512 * 512);
+    if (FILE* f = std::fopen(tp, "rb")) {
+      size_t got = std::fread(T.data(), 4, T.size(), f);
+      std::fclose(f);
+      if (got == T.size()) {
+        auto ev = [](const char* k, float d) { const char* v = std::getenv(k); return v ? (float)std::atof(v) : d; };
+        float cx = ev("HW_TTX", 300), cz = ev("HW_TTZ", 260), S = ev("HW_TTS", 700), Hs = ev("HW_TTH", 150);
+        // base level: the average ground under the stamp, so it sits in the valley instead of floating
+        double sum = 0; int cnt = 0;
+        for (int iz = 0; iz < GRID_N; iz++) for (int ix = 0; ix < GRID_N; ix++) {
+          float x = GRID_MIN + ix * GRID_STEP, z = GRID_MIN + iz * GRID_STEP;
+          if (std::fabs(x - cx) < S * 0.5f && std::fabs(z - cz) < S * 0.5f) { sum += g_grid[(size_t)iz * GRID_N + ix]; cnt++; }
+        }
+        float base = cnt ? (float)(sum / cnt) : 0.0f;
+        auto smp = [&](float u, float v) {
+          u = clampf(u, 0, 1) * 511; v = clampf(v, 0, 1) * 511;
+          int i = std::min((int)u, 510), j = std::min((int)v, 510); float fu = u - i, fv = v - j;
+          const float* r0 = &T[(size_t)j * 512], *r1 = &T[(size_t)(j + 1) * 512];
+          return (r0[i] * (1 - fu) + r0[i + 1] * fu) * (1 - fv) + (r1[i] * (1 - fu) + r1[i + 1] * fu) * fv;
+        };
+        for (int iz = 0; iz < GRID_N; iz++) for (int ix = 0; ix < GRID_N; ix++) {
+          float x = GRID_MIN + ix * GRID_STEP, z = GRID_MIN + iz * GRID_STEP;
+          float u = (x - cx) / S + 0.5f, v = (z - cz) / S + 0.5f;
+          if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+          float e = std::min(std::min(u, 1 - u), std::min(v, 1 - v));
+          float w = sstep(e, 0.0f, 0.12f);   // feathered edge blends into the existing ground
+          float h = base + smp(u, v) * Hs - Hs * ev("HW_TTO", 0.25f);
+          float& g = g_grid[(size_t)iz * GRID_N + ix];
+          g = g + (h - g) * w;
+        }
+      }
+    }
+  }
   parallelFor(GRID_N, [](int a, int b) {
     for (int iz = a; iz < b; iz++)
       for (int ix = 0; ix < GRID_N; ix++) {

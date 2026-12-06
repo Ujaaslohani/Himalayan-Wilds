@@ -279,6 +279,7 @@ void loadSettings() {
       else if (k == "full_map") s.fullMap = bv;
       else if (k == "fps_limit") s.fpsLimit = iv;
       else if (k == "menu_fps") s.menuFps = iv;
+      else if (k == "surface_detail") s.surfaceFx = v == "low" ? 0 : v == "medium" ? 1 : 2;
       else if (k == "leaf_prepass") s.leafPrepass = v == "auto" ? 2 : bv ? 1 : 0;
       else if (k == "eco_mode") s.eco = bv;
       else if (k == "temporal_upscale_v2") s.temporalUpscale = bv;  // new key: the old one defaulted on
@@ -456,6 +457,7 @@ bool saveSettings() {
                 s.width, s.height, g_fullscreen ? "true" : "false", s.vsync ? "true" : "false", s.msaa, s.fxaa ? "true" : "false", s.ssao ? "true" : "false", s.volumetric ? "true" : "false", s.volFog ? "true" : "false", s.waterRefl ? "true" : "false", s.shadowSize, s.textureSize, s.adaptiveQuality ? "true" : "false", s.adaptiveDetail ? "true" : "false", s.triBudget, s.uiScale, s.edgeUpscale ? "true" : "false", s.renderScale, s.renderRes, s.drawDistance, s.fullMap ? "true" : "false", s.fpsLimit, s.menuFps, s.leafPrepass == 2 ? "auto" : s.leafPrepass ? "on" : "off", s.temporalUpscale ? "true" : "false", s.eco ? "true" : "false",
                 s.weather == 1 ? "rain" : s.weather == 2 ? "clear" : "auto", s.grassRadius, s.undergrowthRadius, s.treeRadius, s.rockRadius, s.fov, s.mouseSensitivity, s.playerSpeed, s.sprintMultiplier, s.gravity, s.musicVolume, s.sfxVolume);
   std::string out = b;
+  out += std::string("\n[detail]\n; surface detail: high (parallax relief on ground and rocks within ~10 m), medium (~5 m) or low (off, ~1-3 ms faster on entry-level cards)\nsurface_detail = ") + (s.surfaceFx == 0 ? "low" : s.surfaceFx == 1 ? "medium" : "high") + "\n";
   char hb[128];
   std::snprintf(hb, sizeof hb, "\n[hud]\nhud = %s\n; hidden HUD pieces (bit mask, set from Options > HUD)\nhud_hide = %u\n", s.hudOn ? "true" : "false", s.hudHide);
   out += hb;

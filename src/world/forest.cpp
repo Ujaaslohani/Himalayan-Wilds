@@ -93,7 +93,7 @@ const float TREE_W[B_COUNT][8] = {      // oak, maple, birch, cedar, rhododendro
     {0.12f, 0.10f, 0.04f, 0.10f, 0.06f, 0.22f, 0.14f, 0.22f},  // crag
     {0.06f, 0.05f, 0.30f, 0.10f, 0, 0.12f, 0.27f, 0.10f},      // snow line: birch and (tall) cedar, some hardy oak/maple
     {0.14f, 0.10f, 0, 0, 0.10f, 0.34f, 0, 0.32f},              // fern forest: tall oak and maple dominate
-    {0.16f, 0.12f, 0.06f, 0, 0.10f, 0.30f, 0, 0.26f}};         // meadow copses
+    {0.10f, 0.08f, 0.06f, 0.16f, 0.10f, 0.18f, 0.16f, 0.16f}};  // meadow copses (v1.2: conifers mixed in, as on Himalayan slopes)
 const float UNDER_W[B_COUNT][16] = {    // fern, bush, flowering bush, daisies, violets, poppy, lupin, jalapeno,
                                          // leafy bush A/B, leafy herb A/B, leafy clump A/B (v0.9.84: nettle removed), tall shrub A/B (v0.9.94, 2-3 m)
     {0.207f, 0, 0, 0.025f, 0.025f, 0.05f, 0, 0.1f, 0.06f, 0.06f, 0.05f, 0.05f, 0.047f, 0.046f, 0.14f, 0.14f},
@@ -110,8 +110,8 @@ const float ROCK_W[B_COUNT][7] = {      // medium, slab, jagged, boulder, stump,
 const float BIOME_MUL[4][B_COUNT] = {
     {0.75f, 0.6f, 0.3f, 0.8f, 1.0f},     // grass
     {0.8f, 0.5f, 0.25f, 1.0f, 1.1f},     // undergrowth
-    {1.0f, 1.5f, 0.6f, 0.8f, 0.35f},     // rocks
-    {0.55f, 0.45f, 0.7f, 0.7f, 0.14f}};  // trees (kept near the first valley's density: thicker forest cost ~300k triangles and 5 ms)
+    {1.0f, 1.5f, 0.6f, 0.8f, 0.8f},      // rocks (v1.2: boulders scattered through the meadows, was 0.35)
+    {0.55f, 0.45f, 0.7f, 0.7f, 0.2f}};   // v1.2 meadows: a few more lone conifers (was 0.14)  // trees (kept near the first valley's density: thicker forest cost ~300k triangles and 5 ms)
 // density multiplier for a layer at (x, z), and which biome's mix to draw from (-1 = the first valley's)
 float biomeFlora(int layer, float x, float z, int& biome) {
   biome = -1;
@@ -303,13 +303,18 @@ const std::vector<Item>& getCell(CellCache& C, int layer, int cx, int cz) {
         scl = 0.75f + 0.55f * sc;
         y = world::getTerrainHeight(x, z);
       }
-      if (layer == L_UNDER && L.files[fi].first.rfind("Flower", 0) == 0) scl *= 1.6f;
+      if (layer == L_UNDER && L.files[fi].first.rfind("Flower", 0) == 0) scl = 1.25f + 0.35f * sc;   // v1.3.16: 1.1-1.45 m: well above the grass, below the jalapeno (was 0.65-1.3 m)
       if (layer == L_UNDER && L.files[fi].first.rfind("Lupin", 0) == 0) scl *= 1.4f;   // v0.9.79: lupin 0.6-1.2 m
       if (layer == L_UNDER && (L.files[fi].first.rfind("Jalapeno", 0) == 0 || L.files[fi].first.rfind("Leafy", 0) == 0 || L.files[fi].first.rfind("Tall Shrub", 0) == 0)) {
         float fdn = world::forestDensity(x, z);   // these three belong to the woods: rare outside them
         if (fdn < 0.35f && std::fmod(pick * 13.7f, 1.0f) < 0.85f * (1.0f - fdn / 0.35f)) continue;
       }
       if (layer == L_UNDER && (L.files[fi].first.rfind("Jalapeno", 0) == 0 || L.files[fi].first.rfind("Leafy", 0) == 0 || L.files[fi].first.rfind("Tall Shrub", 0) == 0)) scl = 0.92f + 0.16f * sc;   // nettle 0.9 m, jalapeno 1.6 m, blueberry 1.2 m: kept above the grass   // flower clumps: big enough to read in the grass
+      if (layer == L_UNDER) {   // v1.3.16: small plants 35% bigger (herbs, clumps, ferns, nettles, moss, lupins)
+        const std::string& f = L.files[fi].first;
+        if (f.rfind("Leafy Herb", 0) == 0 || f.rfind("Leafy Clump", 0) == 0 || f.rfind("Fern", 0) == 0 || f.rfind("Lupin", 0) == 0 ||
+            f.rfind("mtree:fern", 0) == 0 || f.rfind("mtree:nettle", 0) == 0 || f.rfind("mtree:moss", 0) == 0) scl *= 1.35f;
+      }
       if (layer == L_UNDER) {
         // in the woods, bushes and big plants grow into a 1.5-3 m shrub layer (the gap between grass and canopy)
         const std::string& f = L.files[fi].first;
@@ -319,13 +324,13 @@ const std::vector<Item>& getCell(CellCache& C, int layer, int cx, int cz) {
         }
       }
       if (clutter) scl = 0.85f + 0.45f * sc;
-      if (fi == 27 && layer == L_UNDER) scl = 0.8f + 0.5f * sc;
+      if (fi == 27 && layer == L_UNDER) scl = 0.65f + 0.4f * sc;   // v1.3: reeds 0.65-1.05 m, well below eye height
       items.push_back({x, y, z, rot * TAU, scl, keep, (uint16_t)fi});
     }
   if (layer == L_UNDER && !items.empty()) {
     // v1.1.0: spacing. Big plants (tall shrubs, bushes) keep 3 m from each other; nothing grows within 1.4 m of a
     // trunk (big plants 2.4 m); small plants keep out of a big plant's crown (1.5 m)
-    auto big = [&](const Item& it) { const std::string& f = L.files[it.file].first; return f.rfind("Tall Shrub", 0) == 0 || f.rfind("Bush", 0) == 0 || f.rfind("Leafy Bush", 0) == 0; };
+    auto big = [&](const Item& it) { const std::string& f = L.files[it.file].first; return f.rfind("Tall Shrub", 0) == 0 || f.rfind("mtree:", 0) == 0 || f.rfind("Bush", 0) == 0 || f.rfind("Leafy Bush", 0) == 0; };
     std::vector<std::pair<float, float>> trunks;
     for (int dz = -1; dz <= 1; dz++)
       for (int dx = -1; dx <= 1; dx++) {
@@ -521,7 +526,7 @@ void defineLayers() {
   LAYERS.push_back({L_UNDER, 202,
                     {{"Fern.glb", 0.09f}, {"Bush.glb", 0.002f}, {"Bush with Flowers.glb", 0.08f},
                      {"Flower Group.glb", 0.1f}, {"Flower Group-LqTljN6Wg2.glb", 0.05f}, {"Flower Single.glb", 0.07f},
-                     {"Lupin.glb", 0.0f}, {"Jalapeno.glb", 0.07f}, {"Leafy Bush A.glb", 0.03f}, {"Leafy Bush B.glb", 0.03f}, {"Leafy Herb A.glb", 0.025f}, {"Leafy Herb B.glb", 0.025f}, {"Leafy Clump A.glb", 0.025f}, {"Leafy Clump B.glb", 0.025f}, {"Tall Shrub 01.glb", 0.059f}, {"Tall Shrub 02.glb", 0.059f}, {"Tall Shrub 03.glb", 0}, {"Tall Shrub 04.glb", 0}, {"Tall Shrub 05.glb", 0}, {"Tall Shrub 06.glb", 0}, {"Tall Shrub 07.glb", 0}, {"Tall Shrub 08.glb", 0}, {"Tall Shrub 09.glb", 0}, {"Tall Shrub 10.glb", 0}, {"Ground Litter.glb", 0}, {"Ground Twigs.glb", 0}, {"Ground Cones.glb", 0}, {"Reeds.glb", 0}},   // weight 0: only the outer meadows grow it (keeps every plant of the first valley where it was)
+                     {"Lupin.glb", 0.0f}, {"Jalapeno.glb", 0.07f}, {"Leafy Bush A.glb", 0.03f}, {"Leafy Bush B.glb", 0.03f}, {"Leafy Herb A.glb", 0.025f}, {"Leafy Herb B.glb", 0.025f}, {"Leafy Clump A.glb", 0.025f}, {"Leafy Clump B.glb", 0.025f}, {"Tall Shrub 01.glb", 0.03f}, {"Tall Shrub 02.glb", 0.03f}, {"mtree:abelia-01", 0.012f}, {"mtree:abelia-02", 0.012f}, {"mtree:abelia-03", 0.012f}, {"mtree:abelia-04", 0.012f}, {"mtree:fern-01", 0.02f}, {"mtree:fern-02", 0.012f}, {"mtree:fern-03", 0.02f}, {"mtree:fern-04", 0.02f}, {"mtree:nettle-01", 0.01f}, {"mtree:nettle-02", 0.01f}, {"mtree:moss-01", 0.012f}, {"mtree:moss-02", 0.012f}, {"mtree:moss-03", 0.012f}, {"mtree:cistus-01", 0.01f}, {"mtree:cistus-02", 0.01f}, {"mtree:cistus-03", 0.01f}, {"mtree:cistus-04", 0.01f}, {"mtree:cistus-05", 0.01f}, {"mtree:cistus-06", 0.01f}, {"Tall Shrub 03.glb", 0}, {"Tall Shrub 04.glb", 0}, {"Tall Shrub 05.glb", 0}, {"Tall Shrub 06.glb", 0}, {"Tall Shrub 07.glb", 0}, {"Tall Shrub 08.glb", 0}, {"Tall Shrub 09.glb", 0}, {"Tall Shrub 10.glb", 0}, {"Ground Litter.glb", 0}, {"Ground Twigs.glb", 0}, {"Ground Cones.glb", 0}, {"Reeds.glb", 0}},   // weight 0: only the outer meadows grow it (keeps every plant of the first valley where it was)
                     5,
                     [](float x, float z, float h) -> float {
                       if (h < -0.5f || h > 88 || world::pathDistance(x, z) < 3.0f || world::nearRoute(x, z) < 4.2f || hypot2(x, z) < SETTLEMENT_RADIUS || world::slopeAt(x, z) > 0.8f) return 0;
@@ -549,7 +554,9 @@ void defineLayers() {
   LAYERS.push_back({L_TREE, 404,
                     {{"ptree:oak", 0.19f}, {"ptree:maple", 0.16f}, {"ptree:birch", 0.12f}, {"ptree:Pine-cedar", 0.18f}, {"ptree:rhodo", 0.10f},
                      {"ptree:oak-tall", 0.08f}, {"ptree:Pine-cedar-tall", 0.06f}, {"ptree:maple-tall", 0.08f},
-                     {"ptree:oak-v2", 0.0f}, {"ptree:maple-v2", 0.0f}, {"ptree:birch-v2", 0.0f}, {"ptree:Pine-cedar-v2", 0.0f}, {"ptree:oak-tall-v2", 0.0f}, {"ptree:maple-tall-v2", 0.0f}},  // tall variants stand among the usual heights
+                     {"ptree:oak-v2", 0.0f}, {"ptree:maple-v2", 0.0f}, {"ptree:birch-v2", 0.0f}, {"ptree:Pine-cedar-v2", 0.0f}, {"ptree:oak-tall-v2", 0.0f}, {"ptree:maple-tall-v2", 0.0f},
+                     {"mtree:alder-01", 0.04f}, {"mtree:alder-02", 0.04f}, {"mtree:alder-03", 0.04f}, {"mtree:alder-04", 0.04f}, {"mtree:alder-05", 0.04f}, {"mtree:alder-06", 0.04f},
+                     {"mtree:maple-01", 0.03f}, {"mtree:maple-02", 0.03f}, {"mtree:maple-03", 0.03f}, {"mtree:maple-04", 0.03f}, {"mtree:maple-05", 0.03f}, {"mtree:maple-06", 0.03f}},   // v1.3.6: alders baked from photo models  // tall variants stand among the usual heights
                     3,
                     [](float x, float z, float h) -> float {
                       if (h < -0.3f || h > 84 || world::slopeAt(x, z) > 0.85f || world::nearRoute(x, z) < 4.5f) return 0;
@@ -662,6 +669,13 @@ LodCfg lodForS(int layer, float ds) {
   return {std::max(10.0f, clampf(8 * dd, 10, 24) * ds), std::max(16.0f, clampf(20 * dd, 25, 60) * (0.5f + 0.5f * ds)), o, false};
 }
 LodCfg lodFor(int layer) { return lodForS(layer, effScale()); }
+// v1.3.16: types without a far picture (the 40 atlas rows go to trees first; since v1.3.6 the photo trees and shrubs took
+// the rows the jalapeno, flowers and herbs had in v1.3.4) are drawn in 3D out to where the pictures would start, at
+// least. Before, they ended at the undergrowth radius setting: with a small radius they vanished a few metres away.
+float noImpRadius(int layer, const LodCfg& lc) {
+  float R = LAYERS[layer].radius();
+  return layer == L_UNDER ? std::max(R, lc.imp + impBand(layer)) : R;
+}
 
 struct BuildJob {
   float px, pz, fx, fz;
@@ -750,6 +764,7 @@ void compute(BuildJob& J) {
             rot += (15 - std::round(fade * 15)) * TAU;
           }
           if (blocked(it.x, it.z, J.blockers)) continue;
+          if (impLayer && slot->imp < 0 && layer.id == L_UNDER && d > noImpRadius(layer.id, lc)) continue;   // v1.3.16 (see noImpRadius)
           InstLite inst{it.x, it.y, it.z, it.scale, rot};
           size_t si = index[slot];
           if (impLayer && slot->imp >= 0) {
@@ -877,6 +892,8 @@ void apply(BuildJob& J) {
     uploadShared(s->parts, &PartSlot::shadowBatch, s->shadowItems);
     s->gen++;
     g_instances += (int)s->items.size();
+    static const bool slotDbg = std::getenv("HW_SLOTDBG") != nullptr;
+    if (slotDbg && (s->file.rfind("mtree", 0) == 0 || s->file == "ptree:oak")) std::printf("slot %s: near %zu mid %zu far %zu imp %d hasLod %d parts %zu\n", s->file.c_str(), s->items.size(), s->midItems.size(), s->farItems.size(), s->imp, (int)s->hasLod, s->parts.size());
   }
 }
 
@@ -920,10 +937,13 @@ bool horizonVisibleImpl(const Vec3& mn, const Vec3& mx) {
   return vis;
 }
 
+bool g_noHiz = false;   // v1.3.12: set while gathering grass-height layers
 bool chunkVisible(const FileSlot::Range& r) {
   const Camera& cam = render::cam;
   if (!cam.box(r.mn, r.mx)) return false;
-  if (!render::hizVisible(r.mn, r.mx)) return false;  // behind a house, rock face or nearer trunks last frame
+  // v1.3.12: the depth pyramid includes the grass, which is see-through: plants standing in or behind grass were judged
+  // hidden and stayed hidden until the player moved 1.5 m ("plants disappear when I step back"). Undergrowth skips it.
+  if (!g_noHiz && !render::hizVisible(r.mn, r.mx)) return false;  // behind a house, rock face or nearer trunks last frame
   float cx = (r.mn.x + r.mx.x) * 0.5f, cz = (r.mn.z + r.mx.z) * 0.5f;
   float dist = hypot2(cx - cam.pos.x, cz - cam.pos.z);
   if (dist < 35) return true;
@@ -1030,7 +1050,9 @@ void cullVisible() {
     LodCfg lc = lodFor(s->layer);
     bool useImp = g_impReady && s->imp >= 0;
     float nearMax = !useImp ? 1e9f : s->hasLod ? lc.mid + MID_BAND : lc.imp + impBand(s->layer);
+    g_noHiz = s->layer == L_UNDER || s->layer == L_GRASS;   // small ground plants (L_GRASS) may stay hidden behind grass: they are hidden in reality too
     if (gatherVisible(s->items, s->ranges, s->visible, s->gen, s->sigN, 0, nearMax)) uploadShared(s->parts, &PartSlot::batch, s->visible);
+    { static const bool dbg = std::getenv("HW_SLOTDBG") != nullptr; if (dbg && s->file == "mtree:alder-03" && (render::frameNo % 50) == 0) std::printf("vis %s: items %zu ranges %zu visible %zu batch %d nearMax %.1f mid %.1f imp %.1f\n", s->file.c_str(), s->items.size(), s->ranges.size(), s->visible.size(), s->parts.empty() ? -1 : s->parts[0].batch.count, nearMax, lc.mid, lc.imp); }
     g_instances += (int)s->visible.size();
     if (s->imp >= 0) {
       if (gatherVisible(s->farItems, s->farRanges, s->farVisible, s->gen, s->sigF, lc.imp)) impDirty[s->layer] = true;
@@ -1043,7 +1065,7 @@ void cullVisible() {
   if (g_impQuad.vao)
     for (int L = 0; L < 4; L++) if (impDirty[L] && L != L_GRASS) rebuildImpostorMerge(L);
   int budget = g_settings.triBudget;
-  if (budget <= 0 || !g_impReady) { g_budgetScale = 1.0f; return; }
+  if (true || budget <= 0 || !g_impReady) { g_budgetScale = 1.0f; return; }   // v1.3.10: the triangle budget no longer pulls the plant and tree rings in (it made objects pop): fixed distances
   // v1.0.0: the geometry count alone cut detail to 45% ~10 s in (once the far pictures were ready) on a card that was
   // idle most of the frame. Now the budget is lifted while the GPU has room; it applies again above 70% load.
   static bool busy = false;
@@ -1097,8 +1119,8 @@ void cullVisible() {
   if (s_slot < g_slots.size()) return;   // not finished: carry on next frame
   s_slot = 0; s_item = 0; s_phase = 0;
   (void)s_trees;
-  float cap = std::min(1.0f, g_settings.detailScale), pick = 0.3f;
-  for (float sc = cap; sc >= 0.3f; sc -= 0.05f) {
+  float cap = std::min(1.0f, g_settings.detailScale), pick = 0.7f;   // v1.3.9: never below 0.7 (was 0.3): plants popped out a few metres away
+  for (float sc = cap; sc >= 0.7f; sc -= 0.05f) {
     double T = 0;
     for (int L = 1; L < 4; L++) {
       LodCfg c = lodForS(L, sc);
@@ -2161,7 +2183,7 @@ std::vector<AssetRequest> requiredFiles() {
   std::vector<AssetRequest> out;
   for (auto& L : LAYERS)
     for (auto& f : L.files)
-      if (f.first.rfind("proc:", 0) != 0 && f.first.rfind("ptree:", 0) != 0) out.push_back({f.first, names[L.id], L.colorFloor});
+      if (f.first.rfind("proc:", 0) != 0 && f.first.rfind("ptree:", 0) != 0 && f.first.rfind("mtree:", 0) != 0) out.push_back({f.first, names[L.id], L.colorFloor});
   for (auto f : GARDEN_FILES) out.push_back({f, "under", -1});
   return out;
 }
@@ -2437,9 +2459,14 @@ bool gpuCullAvailable() {
   }
   return st == 1;
 }
+static bool g_cullHz = false;
 static void gpuCullBatches(int bsel) {  // 0 near batch, 1 mid (lod) batch
   for (auto& sp : g_slots) {
     if (sp->parts.empty()) continue;
+    // v1.3.15: undergrowth is never culled on the GPU. Plants still vanished on the player's card a few metres away
+    // although every CPU path (and this path on the test machine) keeps them; the CPU lists are already frustum- and
+    // chunk-culled, so this costs little. Without an entry here drawBatch() draws the CPU list directly.
+    if (sp->layer == L_UNDER || sp->layer == L_GRASS) continue;
     InstBatch PartSlot::*mb = bsel == 0 ? &PartSlot::batch : &PartSlot::lodBatch;
     InstBatch& owner = sp->parts[0].*mb;
     if (owner.count <= 0 || !owner.ivbo) continue;
@@ -2506,6 +2533,10 @@ static void gpuCullBatches(int bsel) {  // 0 near batch, 1 mid (lod) batch
     glUniform1ui(lC, (GLuint)g.cmd0);
     glUniform1ui(lK, (GLuint)g.ncmd);
     glUniform2f(lS, g.cy, g.R);
+    // v1.3.13: undergrowth skips the Hi-Z test here too: the depth pyramid includes the see-through grass, so a
+    // jalapeno or flower standing in grass was culled as "hidden" a few metres away (the CPU-side skip was not enough)
+    static GLint lH = glGetUniformLocation(g_cullProg, "u_hzOn");
+    glUniform1i(lH, (g_cullHz && sp->layer != L_UNDER && sp->layer != L_GRASS) ? 1 : 0);
     gfx::dispatchCompute(1, 1, 1);
   }
 }
@@ -2527,6 +2558,7 @@ void gpuCullForest() {
   unsigned hz = 0; Mat4 hvp; Vec3 hcam; int hw = 0, hh = 0;
   bool hzOn = render::hizTexture(hz, hvp, hcam, hw, hh);
   glUniform1i(glGetUniformLocation(g_cullProg, "u_hzOn"), hzOn ? 1 : 0);
+  g_cullHz = hzOn;
   glUniformMatrix4fv(glGetUniformLocation(g_cullProg, "u_hzVP"), 1, GL_FALSE, hvp.m);
   glUniform3f(glGetUniformLocation(g_cullProg, "u_hzCam"), hcam.x, hcam.y, hcam.z);
   glUniform2i(glGetUniformLocation(g_cullProg, "u_hzSize"), hw, hh);
@@ -2766,8 +2798,10 @@ void leafDeferEnd() {
   glBindFramebuffer(GL_FRAMEBUFFER, g_lg.sceneFbo);
 }
 
+void dbgSlot(const char* file, float x, float z);
 void drawOpaque() {
   glDisable(GL_CULL_FACE);
+  { static const bool dj = std::getenv("HW_DBGJAL") != nullptr; if (dj && render::frameNo % 10 == 0) dbgSlot("Jalapeno.glb", 98.5f, 33.9f); }
   bool imp = g_impReady;
   g_tuner.begin();
   if (g_tuner.gpu()) gpuCullForest();
@@ -2791,7 +2825,7 @@ void drawOpaque() {
     bool useImp = imp && s->imp >= 0;
     for (auto& p : s->parts) {
       if (p.mat.cutout) continue;
-      float R = LAYERS[s->layer].radius();
+      float R = noImpRadius(s->layer, lc);
       int li = s->layer < 4 ? s->layer : 3;
       int pi = profOpen ? profOpen(LAYER_PROF[0][li]) : -1;
       if (!useImp) drawPart(p, p.batch, 0, R * 0.84f, R, 0, 0, packed);
@@ -2816,7 +2850,7 @@ void drawOpaque() {
       bool useImp = imp && s->imp >= 0;
       for (auto& p : s->parts) {
         if (!p.mat.cutout || p.proc) continue;
-        float R = LAYERS[s->layer].radius();
+        float R = noImpRadius(s->layer, lc);
         int li = s->layer < 4 ? s->layer : 3;
         int pi = profOpen ? profOpen(LAYER_PROF[0][li]) : -1;
         if (!useImp) drawPart(p, p.batch, OF_DEFERRED, R * 0.84f, R, 0, 0, packed);
@@ -2846,7 +2880,7 @@ void drawOpaque() {
     bool useImp = imp && s->imp >= 0;
     for (auto& p : s->parts) {
       if (!p.mat.cutout || p.proc) continue;
-      float R = LAYERS[s->layer].radius();
+      float R = noImpRadius(s->layer, lc);
       if (!useImp) drawPart(p, p.batch, OF_DEPTH, R * 0.84f, R, 0, 0, packed);
       else if (s->hasLod) drawPart(p, p.batch, OF_DEPTH, lc.mid, lc.mid + MID_BAND, 0, 0, packed);
       else drawPart(p, p.batch, OF_DEPTH, lc.imp, lc.imp + impBand(s->layer), 0, 0, packed);
@@ -2866,7 +2900,7 @@ void drawOpaque() {
     for (auto& p : s->parts) {
       if (defer && p.mat.cutout && !p.proc) continue;  // already drawn and lit by the shade-once pass
       if (!p.mat.cutout && solidFirst) continue;        // solid parts went first, above
-      float R = LAYERS[s->layer].radius();
+      float R = noImpRadius(s->layer, lc);
       int li = s->layer < 4 ? s->layer : 3;
       int pi = profOpen ? profOpen(LAYER_PROF[0][li]) : -1;
       if (!useImp) drawPart(p, p.batch, 0, R * 0.84f, R, 0, 0, packed);
@@ -3073,6 +3107,26 @@ void precomputeItems() {
   for (int L = L_UNDER; L <= L_TREE; L++) for (auto& c : g_pre[L]) { c.shrink_to_fit(); n += c.size(); }
   g_preReady.store(true, std::memory_order_release);
   buildRockMask();
+  if (const char* lu = std::getenv("HW_LINEUP")) {   // v1.3.6 test hook: "layer:x:z:spacing:fileA,fileB,..." plants a row, clears around it
+    int L = 3; float lx = 0, lz = 0, spc = 10; char files[2048] = {};
+    if (std::sscanf(lu, "%d:%f:%f:%f:%2047[^\n]", &L, &lx, &lz, &spc, files) == 5) {
+      std::vector<std::string> fl; std::string cur;
+      for (const char* c = files; ; c++) { if (*c == ',' || !*c) { if (!cur.empty()) fl.push_back(cur); cur.clear(); if (!*c) break; } else cur += *c; }
+      float x1 = lx + spc * (fl.size() - 1);
+      for (int LL = L_UNDER; LL <= L_TREE; LL++)
+        for (auto& c : g_pre[LL]) c.erase(std::remove_if(c.begin(), c.end(), [&](const Item& it) { return it.x > lx - spc && it.x < x1 + spc && std::fabs(it.z - lz) < 14 + (LL == L_TREE ? 6 : 0); }), c.end());
+      for (size_t i = 0; i < fl.size(); i++) {
+        const LayerDef& LD = LAYERS[L];
+        int fi = -1;
+        for (size_t k = 0; k < LD.files.size(); k++) if (LD.files[k].first == fl[i]) fi = (int)k;
+        if (fi < 0) { std::printf("lineup: %s not in layer %d\n", fl[i].c_str(), L); continue; }
+        Item it{lx + spc * i, world::getTerrainHeight(lx + spc * i, lz), lz, 0.5f, 1.0f, 0.0f, (uint16_t)fi};
+        int cx = (int)std::floor(it.x / CELL) + PRE_N, cz = (int)std::floor(it.z / CELL) + PRE_N;
+        g_pre[L][(size_t)cz * W + cx].push_back(it);
+      }
+      std::printf("lineup: %zu items\n", fl.size());
+    }
+  }
   std::printf("forest items precomputed: %zu in %.0f ms (%.1f MB)\n", n, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), n * sizeof(Item) / 1048576.0);
 }
 
@@ -3225,6 +3279,11 @@ bool findTree(const char* name, float x, float z, float& ox, float& oz) {
   }
   return ok;
 }
+const std::vector<Blocker>& blockers() { return g_blockers; }
+bool isBlocked(float x, float z, float pad) {
+  for (const Blocker& bk : g_blockers) { float dx = x - bk.x, dz = z - bk.z, r = bk.r + pad; if (dx * dx + dz * dz < r * r) return true; }
+  return false;
+}
 void nearTrees(float x, float z, float r, std::vector<float>& out, int max) {
   struct N { float d; Item it; };
   std::vector<N> near;
@@ -3257,6 +3316,16 @@ bool nearestRock(float x, float z, float& ox, float& oz, float& os) {
         if (d < best) { best = d; ox = it.x; oz = it.z; os = it.scale; }
       }
   return best < 1e8f;
+}
+
+void dbgSlot(const char* file, float x, float z) {   // v1.3.15 test hook: where is the plant at (x, z) in the draw lists?
+  auto has = [&](const std::vector<InstLite>& v) { for (auto& q : v) if (std::fabs(q.x - x) < 0.2f && std::fabs(q.z - z) < 0.2f) return 1; return 0; };
+  for (auto& sp : g_slots) if (sp->file == file) {
+    LodCfg lc = lodFor(sp->layer);
+    std::printf("dbg %s: d %.2f items %d visible %d mid %d midVis %d far %d hasLod %d imp %d lcmid %.1f lcimp %.1f gpu %d nearBatch %d lodBatch %d mode %d\n", file, hypot2(render::cam.pos.x - x, render::cam.pos.z - z),
+                has(sp->items), has(sp->visible), has(sp->midItems), has(sp->midVisible), has(sp->farItems), (int)sp->hasLod, sp->imp, lc.mid, lc.imp, (int)g_gpuOn,
+                sp->parts.empty() ? -1 : sp->parts[0].batch.count, sp->parts.empty() ? -1 : sp->parts[0].lodBatch.count, g_tuner.cur);
+  }
 }
 
 bool undergrowthNear(float x, float z, float r) {
@@ -3307,4 +3376,140 @@ void shutdown() {
   g_mainCache.clear();
 }
 
+}  // namespace forest
+
+// ---- HW_EXPORTWEB: the whole generated world for the browser build (tools: see web/src/world.ts) ----
+namespace forest {
+void exportWeb(const char* path) {
+  using namespace world;
+  std::string J = "{";
+  auto num = [](float v) { char b[32]; std::snprintf(b, sizeof b, "%.4g", v); return std::string(b); };
+  auto str = [](const std::string& s) { std::string o = "\""; for (char c : s) { if (c == '"' || c == '\\') o += '\\'; o += c; } return o + "\""; };
+  auto farr = [&](const std::vector<float>& v) { std::string o = "["; for (size_t i = 0; i < v.size(); i++) { if (i) o += ","; o += num(v[i]); } return o + "]"; };
+  auto parr = [&](const std::vector<P2>& v) { std::string o = "["; for (size_t i = 0; i < v.size(); i++) { if (i) o += ","; o += num(v[i][0]) + "," + num(v[i][1]); } return o + "]"; };
+  std::vector<uint8_t> bin;
+ std::string K;
+  auto block = [&](const char* name, const void* d, size_t n) {
+    while (bin.size() % 4) bin.push_back(0);
+    K += "\"" + std::string(name) + "\":[" + std::to_string(bin.size()) + "," + std::to_string(n) + "],";
+    bin.insert(bin.end(), (const uint8_t*)d, (const uint8_t*)d + n);
+  };
+  const int N = GRID_N;
+  J += "\"gridN\":" + std::to_string(N) + ",\"gridMin\":" + num(GRID_MIN) + ",\"gridStep\":" + num(GRID_STEP) + ",\"mapHalf\":" + num(MAP_HALF) + ",";
+  const std::vector<float>& G = heightGrid();
+  float lo = 1e9f, hi = -1e9f;
+  for (float v : G) { lo = std::min(lo, v); hi = std::max(hi, v); }
+  std::vector<uint16_t> h16(G.size());
+  for (size_t i = 0; i < G.size(); i++) h16[i] = (uint16_t)std::lround((G[i] - lo) / (hi - lo) * 65535.0f);
+  J += "\"hMin\":" + num(lo) + ",\"hMax\":" + num(hi) + ",";
+  block("height", h16.data(), h16.size() * 2);
+  block("color", colorGrid().data(), colorGrid().size() * 4);
+  std::vector<uint8_t> m1((size_t)N * N * 4), m2((size_t)N * N * 4);
+  auto q = [](float v, float s) { return (uint8_t)std::lround(clampf(v * s, 0, 255)); };
+  for (int iz = 0; iz < N; iz++)
+    for (int ix = 0; ix < N; ix++) {
+      float x = GRID_MIN + ix * GRID_STEP, z = GRID_MIN + iz * GRID_STEP;
+      size_t o = ((size_t)iz * N + ix) * 4;
+      PathHit ph = pathQuery(x, z);
+      m1[o] = q(forestDensity(x, z), 255); m1[o + 1] = q(riverMask(x, z), 255); m1[o + 2] = q(ph.rd, 10); m1[o + 3] = q(ph.td, 5);
+      float bw[B_COUNT]; biomeWeights(x, z, bw);
+      m2[o] = (uint8_t)(lakeAt(x, z, 0) + 1); m2[o + 1] = q(outerWeight(x, z), 255); m2[o + 2] = q(mountainFactor(x, z), 255); m2[o + 3] = q(corePathDistance(x, z), 5);
+    }
+  block("mask1", m1.data(), m1.size());
+  block("mask2", m2.data(), m2.size());
+  std::vector<uint8_t> bio((size_t)N * N * 4);
+  for (int iz = 0; iz < N; iz++)
+    for (int ix = 0; ix < N; ix++) {
+      float x = GRID_MIN + ix * GRID_STEP, z = GRID_MIN + iz * GRID_STEP, bw[B_COUNT];
+      biomeWeights(x, z, bw);
+      size_t o = ((size_t)iz * N + ix) * 4;
+      bio[o] = q(bw[B_CRAG], 255); bio[o + 1] = q(bw[B_SNOW], 255); bio[o + 2] = q(bw[B_FERN], 255); bio[o + 3] = q(bw[B_MEADOW], 255);
+    }
+  block("biome", bio.data(), bio.size());
+  {  // ground detail inputs at ~2.2 m: canopy cover, wetness, bare-earth noise, sky openness (envmap CPU copies)
+    const int E = 768;
+    std::vector<uint8_t> ev((size_t)E * E * 4);
+    // ground contact shade under trees and rocks (envmap detail map r, 1536^2): bake it now, read it back, halve
+    envmap::setDetailSources({}, {});
+    envmap::bind();
+    std::vector<uint8_t> det((size_t)1536 * 1536 * 4);
+    glActiveTexture(GL_TEXTURE16);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, det.data());
+    glActiveTexture(GL_TEXTURE0);
+    for (int j = 0; j < E; j++) for (int i = 0; i < E; i++) {
+      float x = GRID_MIN + (i + 0.5f) * (1705.0f / E), z = GRID_MIN + (j + 0.5f) * (1705.0f / E);
+      size_t o = ((size_t)j * E + i) * 4;
+      int di = std::min(1535, i * 2), dj = std::min(1535, j * 2);
+      int sh = 0; for (int b = 0; b < 2; b++) for (int a = 0; a < 2; a++) sh += det[((size_t)std::min(1535, dj + b) * 1536 + std::min(1535, di + a)) * 4];
+      ev[o] = (uint8_t)(255 - sh / 4);   // 0 open .. 255 fully shaded ev[o + 1] = q(envmap::wetAt(x, z), 255); ev[o + 2] = q(envmap::bareAt(x, z), 255); ev[o + 3] = q(envmap::openAt(x, z), 255);
+    }
+    J += "\"envN\":" + std::to_string(E) + ",";
+    block("env", ev.data(), ev.size());
+  }
+  {  // rock mask at 2 m
+    const int R = RM_N / 2;
+    std::vector<uint8_t> rm((size_t)R * R);
+    for (int j = 0; j < R; j++) for (int i = 0; i < R; i++) {
+      int a = 0; for (int dj = 0; dj < 2; dj++) for (int di = 0; di < 2; di++) a = std::max(a, (int)g_rockMask[(size_t)(j * 2 + dj) * RM_N + i * 2 + di]);
+      rm[(size_t)j * R + i] = (uint8_t)a;
+    }
+    J += "\"rockN\":" + std::to_string(R) + ",";
+    block("rock", rm.data(), rm.size());
+  }
+  // forest items (exact placements of the desktop game)
+  J += "\"layers\":[";
+  for (int L = L_UNDER; L <= L_TREE; L++) {
+    std::vector<float> f; std::vector<uint16_t> fi;
+    for (auto& c : g_pre[L]) for (const Item& it : c) { f.insert(f.end(), {it.x, it.y, it.z, it.rot, it.scale, it.keep}); fi.push_back(it.file); }
+    std::string nm = "items" + std::to_string(L);
+    if (L > L_UNDER) J += ",";
+    J += "{\"files\":[";
+    for (size_t k = 0; k < LAYERS[L].files.size(); k++) J += (k ? "," : "") + str(LAYERS[L].files[k].first);
+    J += "],\"n\":" + std::to_string(fi.size()) + "}";
+    block((nm + "f").c_str(), f.data(), f.size() * 4);
+    block((nm + "i").c_str(), fi.data(), fi.size() * 2);
+  }
+  J += "],";
+  J += "\"summits\":[";
+  for (size_t i = 0; i < SUMMITS.size(); i++) J += std::string(i ? "," : "") + "[" + str(SUMMITS[i].name) + "," + num(SUMMITS[i].x) + "," + num(SUMMITS[i].z) + "," + num(SUMMITS[i].h) + "," + num(SUMMITS[i].r) + "]";
+  J += "],\"shrines\":[";
+  for (size_t i = 0; i < SHRINES.size(); i++) J += std::string(i ? "," : "") + "[" + str(SHRINES[i].name) + "," + num(SHRINES[i].x) + "," + num(SHRINES[i].z) + "," + num(SHRINES[i].y) + "," + num(SHRINES[i].yaw) + "]";
+  J += "],\"lakes\":[";
+  for (size_t i = 0; i < LAKES.size(); i++) J += std::string(i ? "," : "") + "[" + str(LAKES[i].name) + "," + num(LAKES[i].x) + "," + num(LAKES[i].z) + "," + num(LAKES[i].r) + "," + num(LAKES[i].level) + "," + num(LAKES[i].depth) + "]";
+  J += "],\"places\":[";
+  for (size_t i = 0; i < PLACES.size(); i++) J += std::string(i ? "," : "") + "[" + str(PLACES[i].name) + "," + num(PLACES[i].x) + "," + num(PLACES[i].z) + "]";
+  J += "],\"steps\":[";
+  for (size_t i = 0; i < STEPS.size(); i++) { const Step& s = STEPS[i]; J += std::string(i ? "," : "") + "[" + num(s.x) + "," + num(s.z) + "," + num(s.dx) + "," + num(s.dz) + "," + num(s.hl) + "," + num(s.hw) + "," + num(s.top) + "," + num(s.bottom) + "]"; }
+  J += "],\"gaps\":[";
+  for (size_t i = 0; i < GAPS.size(); i++) { const Gap& g = GAPS[i]; J += std::string(i ? "," : "") + "[" + num(g.x) + "," + num(g.z) + "," + num(g.dx) + "," + num(g.dz) + "," + num(g.hl) + "," + num(g.base) + "," + num(g.rx) + "," + num(g.rz) + "," + num(g.yaw) + "," + (g.pillars ? "1" : "0") + "]"; }
+  J += "],\"roads\":[";
+  for (size_t i = 0; i < ROADS.size(); i++) J += std::string(i ? "," : "") + "{\"pts\":" + parr(ROADS[i].pts) + ",\"cum\":" + farr(ROADS[i].cum) + ",\"hs\":" + farr(ROADS[i].hs) + "}";
+  J += "],\"routes\":[";
+  for (size_t i = 0; i < ROUTES.size(); i++) {
+    const Route& r = ROUTES[i];
+    J += std::string(i ? "," : "") + "{\"name\":" + str(r.name) + ",\"peak\":" + std::to_string(r.peak) + ",\"pts\":" + parr(r.pts) + ",\"cum\":" + farr(r.cum) + ",\"len\":" + num(r.len) + ",\"h0\":" + num(r.h0) + ",\"h1\":" + num(r.h1) + ",\"g\":" + num(r.g) + ",\"top\":" + num(r.top) + ",\"feats\":[";
+    for (size_t k = 0; k < r.feats.size(); k++) { const Feat& f = r.feats[k]; J += std::string(k ? "," : "") + "[" + std::to_string((int)f.kind) + "," + num(f.s) + "," + num(f.len) + "," + num(f.rise) + "," + std::to_string(f.n) + "," + num(f.w) + "," + num(f.pr) + "]"; }
+    J += "]}";
+  }
+  J += "],\"river\":{\"pts\":" + parr(RIVER.pts) + ",\"cum\":" + farr(RIVER.cum) + ",\"wy\":" + farr(RIVER.wy) + ",\"hw\":" + farr(RIVER.hw) + ",\"depth\":" + farr(RIVER.depth) + ",\"rapid\":" + farr(RIVER.rapid) + ",\"len\":" + num(RIVER.len) + ",\"head\":[" + num(RIVER.head[0]) + "," + num(RIVER.head[1]) + "]},";
+  J += "\"bridge\":[" + num(BRIDGE_SITE[0]) + "," + num(BRIDGE_SITE[1]) + "," + num(BRIDGE_ROT) + "],\"ford\":[" + num(FORD_SITE[0]) + "," + num(FORD_SITE[1]) + "],";
+  J += "\"peaks\":[";
+  for (size_t i = 0; i < BACKDROP_PEAKS.size(); i++) J += std::string(i ? "," : "") + num(BACKDROP_PEAKS[i].x) + "," + num(BACKDROP_PEAKS[i].y) + "," + num(BACKDROP_PEAKS[i].z);
+  J += "],\"fences\":[";
+  { auto F = fenceLines(); for (size_t i = 0; i < F.size(); i++) { J += std::string(i ? "," : "") + "["; for (size_t k = 0; k < F[i].size(); k++) J += std::string(k ? "," : "") + num(F[i][k].x) + "," + num(F[i][k].y) + "," + num(F[i][k].z); J += "]"; } }
+  J += "],";
+  {  // far mountain backdrop mesh, P3C4 (stride 16)
+    MeshData bd = buildBackdrop();
+    J += "\"backdropFmt\":" + std::to_string((int)bd.fmt) + ",\"backdropStride\":" + std::to_string(vertexStride(bd.fmt)) + ",\"backdropNV\":" + std::to_string(bd.vertexCount) + ",\"backdropNI\":" + std::to_string(bd.idx.size()) + ",";
+    block("backdropV", bd.verts.data(), bd.verts.size());
+    block("backdropI", bd.idx.data(), bd.idx.size() * 4);
+  }
+  J += K + "\"v\":1}";
+  while (J.size() % 4) J += " ";
+  FILE* f = std::fopen(path, "wb");
+  uint32_t hdr[2] = {0x31575748u /* HWW1 */, (uint32_t)J.size()};
+  std::fwrite(hdr, 4, 2, f); std::fwrite(J.data(), 1, J.size(), f); std::fwrite(bin.data(), 1, bin.size(), f);
+  std::fclose(f);
+  std::fprintf(stderr, "web world: %zu KB json, %zu KB data\n", J.size() / 1024, bin.size() / 1024);
+}
 }  // namespace forest

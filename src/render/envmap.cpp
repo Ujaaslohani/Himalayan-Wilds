@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <chrono>
+#include <mutex>
+#include <thread>
 #include <algorithm>
 
 namespace envmap {
@@ -236,7 +238,9 @@ void build() {
   std::printf("envmap baked in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
-void bakeDetail(const std::vector<Stamp>& occ, const std::vector<FireLight>& lights) {
+// v1.3.5: the CPU half of the bake (pixels only, no GL). The first bake runs during loading; later rebakes (a house
+// built, a lamp added) run on a worker thread and are uploaded when done, instead of freezing play for ~0.4 s
+std::vector<uint8_t> computeDetail(const std::vector<Stamp>& occ, const std::vector<FireLight>& lights) {
   auto t0 = std::chrono::steady_clock::now();
   if (g_treeStamps.empty()) {
     // trees: dark ring at the trunk, softer shade under the crown (stands in for far shadows the shadow map can't reach)
@@ -323,6 +327,11 @@ void bakeDetail(const std::vector<Stamp>& occ, const std::vector<FireLight>& lig
     px[id * 4 + 2] = (uint8_t)std::lround(clamp01((fy[id] - HMIN) / HRANGE) * 255);
     px[id * 4 + 3] = grass[id];
   }
+  std::printf("detail map baked in %.0f ms (%zu tree/rock stamps, %zu occluders, %zu lights)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), g_treeStamps.size(), occ.size(), lights.size());
+  return px;
+}
+
+void uploadDetail(const std::vector<uint8_t>& px) {
   if (!g_detail) {
     glGenTextures(1, &g_detail);
     glBindTexture(GL_TEXTURE_2D, g_detail);
@@ -339,7 +348,29 @@ void bakeDetail(const std::vector<Stamp>& occ, const std::vector<FireLight>& lig
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
   glBindTexture(GL_TEXTURE_2D, 0);
   g_detailBaked = true;
-  std::printf("detail map baked in %.0f ms (%zu tree/rock stamps, %zu occluders, %zu lights)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), g_treeStamps.size(), occ.size(), lights.size());
+}
+
+void bakeDetail(const std::vector<Stamp>& occ, const std::vector<FireLight>& lights) { uploadDetail(computeDetail(occ, lights)); }
+
+std::mutex g_dmMx;
+std::vector<uint8_t> g_dmDone;              // finished worker bake, waiting for upload
+std::vector<Stamp> g_dmOcc;                 // newest sources that arrived while a bake was running
+std::vector<FireLight> g_dmLights;
+bool g_dmPending = false;
+std::atomic<bool> g_dmBusy{false};
+void launchDetail(std::vector<Stamp> occ, std::vector<FireLight> lights) {
+  g_dmBusy = true;
+  std::thread([occ = std::move(occ), lights = std::move(lights)] {
+    std::vector<uint8_t> px = computeDetail(occ, lights);
+    std::lock_guard<std::mutex> lk(g_dmMx);
+    g_dmDone = std::move(px);
+    g_dmBusy = false;
+  }).detach();
+}
+void pollDetail() {
+  std::lock_guard<std::mutex> lk(g_dmMx);
+  if (!g_dmDone.empty()) { uploadDetail(g_dmDone); g_dmDone.clear(); }
+  if (g_dmPending && !g_dmBusy) { g_dmPending = false; launchDetail(g_dmOcc, g_dmLights); }
 }
 
 void setDetailSources(const std::vector<Stamp>& occ, const std::vector<FireLight>& lights) {
@@ -351,11 +382,15 @@ void setDetailSources(const std::vector<Stamp>& occ, const std::vector<FireLight
   if (same) return;
   g_lastOcc = occ;
   g_lastLights = lights;
-  bakeDetail(occ, lights);
+  if (!g_detailBaked) { bakeDetail(occ, lights); return; }   // first bake (loading): at once
+  std::lock_guard<std::mutex> lk(g_dmMx);
+  if (g_dmBusy) { g_dmOcc = occ; g_dmLights = lights; g_dmPending = true; return; }   // one more bake once this one ends
+  launchDetail(occ, lights);
 }
 
 void bind() {
   if (!g_detailBaked) bakeDetail({}, {});
+  pollDetail();
   glActiveTexture(GL_TEXTURE16);
   glBindTexture(GL_TEXTURE_2D, g_detail);
   glActiveTexture(GL_TEXTURE21);

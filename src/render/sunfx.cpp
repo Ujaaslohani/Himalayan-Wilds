@@ -153,7 +153,7 @@ void computeState() {
   static float canopy = 0;
   if ((tick++ % 30) == 0) { near.clear(); forest::nearTrees(cam.pos.x, cam.pos.z, 16, near, 24); canopy = std::min(1.0f, (near.size() / 4) / 10.0f); }
   float low = 1.0f - sstep(sun.y, 0.15f, 0.6f);
-  g_shaftK = 0.12f + 0.3f * canopy * (0.4f + 0.6f * low);   // v0.9.94: about half: the forest beams washed the view toward the sun white
+  g_shaftK = 0.12f + 0.42f * canopy * (0.4f + 0.6f * low);   // v1.2: clearer beams between the trunks   // v0.9.94: about half: the forest beams washed the view toward the sun white
   if (volOn()) g_shaftK = 0.6f * (0.45f + 0.5f * canopy) * (0.55f + 0.75f * low);   // v0.9.77: 40% weaker   // beams in the open too, strongest at dawn / dusk
 }
 

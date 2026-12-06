@@ -41,6 +41,7 @@ uniform float u_cover;
 uniform float u_storm;   // 0..1 rain strength
 uniform float u_flash;   // lightning
 uniform float u_bow;     // rainbow strength
+uniform float u_cloudOn; // debug A/B: HW_NOCLOUDS=1 draws the sky without its cloud layer
 out vec4 fragColor;
 void main(){
   vec3 d = normalize(v_dir);
@@ -78,11 +79,37 @@ void main(){
     float core = exp(-bd * bd * 30.0), wide = exp(-bd * bd * 7.0);
     vec3 bt = normalize(cross(mwN, vec3(0.0, 1.0, 0.0)));
     vec2 bp = vec2(dot(d, bt), bd) * 9.0;
-    float mott = vnoise(bp * 1.7) * 0.6 + vnoise(bp * 4.3) * 0.4;
-    float dust = smoothstep(0.45, 0.75, vnoise(bp * vec2(2.5, 6.0) + 7.0)) * exp(-bd * bd * 120.0);
-    float mw = (core * (0.55 + 0.9 * mott) + wide * 0.25) * (1.0 - 0.75 * dust);
-    float clear = (1.0 - u_cover) * (1.0 - u_storm) * (1.0 - 0.7 * pow(max(md, 0.0), 6.0));
-    col += vec3(0.13, 0.135, 0.17) * mw * smoothstep(0.55, 0.95, night) * clear * smoothstep(0.02, 0.25, d.y);
+    // v1.2 (photo reference: a clear mountain night): clumpy star clouds, a dark rift splitting the band along its
+    // middle, a warm cream core with cooler edges, and a brighter bulge in one stretch of the arch
+    float mott = vnoise(bp * 1.7) * 0.5 + vnoise(bp * 4.3) * 0.3 + vnoise(bp * 11.0) * 0.2;
+    float clouds = smoothstep(0.35, 0.8, mott);
+    float rift = exp(-pow((bd + 0.02 + (vnoise(bp * vec2(0.8, 0.3) + 3.0) - 0.5) * 0.05) * 22.0, 2.0)) * smoothstep(0.3, 0.6, vnoise(bp * vec2(1.2, 3.0) + 11.0));
+    float dust = max(smoothstep(0.45, 0.75, vnoise(bp * vec2(2.5, 6.0) + 7.0)) * exp(-bd * bd * 120.0), rift);
+    float bulge = 1.0 + 0.35 * exp(-pow(dot(d, bt) - 0.35, 2.0) * 6.0);   // a gentler bright stretch (0.8 read as smoke)
+    float mw = (core * (0.5 + 0.45 * clouds) * bulge + wide * 0.2) * (1.0 - 0.6 * dust);   // v1.3.2: less blotchy (the clumps read as smoke)
+    // v1.2: the game's clearest nights still carry ~0.64 cover (thin high cloud), so the band now shows fully on those
+    float clear = (1.0 - smoothstep(0.66, 0.95, u_cover)) * (1.0 - u_storm) * (1.0 - 0.7 * pow(max(md, 0.0), 6.0));
+    vec3 mwc = mix(vec3(0.11, 0.12, 0.14), vec3(0.15, 0.145, 0.14), core * clouds) * 0.75;   // v1.3.2: a faint glow under its stars, not a pale cloud
+    col += mwc * mw * smoothstep(0.55, 0.95, night) * clear * smoothstep(0.08, 0.35, d.y);
+    // v1.2 the faint star field: thousands of pin-point stars too small to draw as points, made per pixel from a 3D
+    // grid of cells around the sky (each cell ~0.06 deg). Denser along the Milky Way, so the band is made of stars
+    {
+      vec3 sd = d * 1000.0;
+      vec3 id = floor(sd);
+      float h = fract(sin(dot(id, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+      float dens = 0.0035 + 0.02 * core * (0.5 + clouds);
+      if (h < dens) {
+        vec3 o = vec3(fract(h * 31.7), fract(h * 57.3), fract(h * 91.1));
+        vec3 sp = normalize(id + 0.2 + 0.6 * o);
+        float ang = length(cross(d, sp));
+        float pix = max(length(fwidth(d)), 1e-5);
+        float b = smoothstep(1.1 * pix, 0.0, ang) * (0.35 + 0.65 * fract(h * 13.3));
+        vec3 tint = fract(h * 7.7) < 0.7 ? vec3(0.9, 0.93, 1.0) : fract(h * 7.7) < 0.88 ? vec3(0.75, 0.84, 1.0) : vec3(1.0, 0.85, 0.66);
+        col += tint * b * 0.55 * smoothstep(0.6, 0.95, night) * (1.0 - smoothstep(0.7, 0.97, u_cover)) * smoothstep(0.03, 0.2, d.y);
+      }
+    }
+    // faint warm airglow low over the horizon on clear dark nights (the brown-grey band in mountain night photos)
+    col += vec3(0.03, 0.026, 0.02) * exp(-max(d.y, 0.0) * 9.0) * smoothstep(0.6, 0.95, night) * clear * (1.0 - 0.6 * u_snow);
   }
   if (u_bow > 0.01) {   // v1.1.4: primary bow at 42 deg round the antisolar point (red outside), faint secondary at 51 deg (reversed)
     float a = acos(clamp(dot(d, -u_sun), -1.0, 1.0));
@@ -92,17 +119,21 @@ void main(){
     float inside = smoothstep(0.73, 0.55, a) * 0.05;   // the sky inside the bow is brighter
     col += (c1 * 0.12 + c2 * 0.04 + inside) * u_bow * smoothstep(-0.01, 0.06, d.y) * u_daylight;
   }
-  if (d.y > 0.0) {
+  if (d.y > 0.0 && u_cloudOn > 0.5) {
     vec2 uv = d.xz / (d.y + 0.15) * 1.35 + vec2(u_clock * 0.004, u_clock * 0.0017);
     // pre-baked fbm: 2 texture reads instead of 7 noise taps per sky pixel
     float n = texture(u_cloudTex, uv * (1.0 / 32.0)).r;
-    float c = smoothstep(0.66 - u_cover * 0.3, 0.8 - u_cover * 0.2, n);
+    // v1.2: firmer edges: fair-weather cumulus, not smeared veils (v1.3: soft again at night, where a hard-edged deck
+    // read as a strange pale shape cut out of the starry sky)
+    float c = smoothstep(0.66 - u_cover * 0.3 - 0.08 * night, 0.75 - u_cover * 0.22 + 0.06 * night, n);
     float n2 = texture(u_cloudTex, (uv + u_sun.xz * 0.12) * (1.0 / 32.0)).g;
     float lit = clamp(0.7 + (n - n2) * 3.0, 0.15, 1.25);
     float mglow = pow(max(md, 0.0), 6.0);
     float cday = smoothstep(0.0, 0.3, day);  // clouds stay lit until late dusk
-    vec3 dark = mix(vec3(0.025, 0.03, 0.05), vec3(0.52, 0.56, 0.64), cday);
-    vec3 bright = mix(vec3(0.07, 0.085, 0.12) + vec3(0.16, 0.18, 0.22) * mglow, mix(u_sunTint, vec3(1.0), 0.55), cday);
+    vec3 dark = mix(vec3(0.025, 0.03, 0.05), vec3(0.5, 0.56, 0.68), cday);   // v1.2: blue-grey cloud bases
+    // v1.3: night clouds are dark shapes that blot out the stars, silvered only close to the moon (they were ~5x
+    // brighter than the clear night sky: a pale glowing deck over half the sky)
+    vec3 bright = mix(vec3(0.016, 0.02, 0.03) + vec3(0.1, 0.11, 0.14) * pow(max(md, 0.0), 14.0), mix(u_sunTint, vec3(1.0), mix(0.55, 0.85, smoothstep(0.15, 0.45, u_sun.y))), cday);   // v1.2: white sunlit tops by day (cream only at low sun)
     vec3 cc = mix(dark, bright, clamp(lit, 0.0, 1.0)) + u_sunTint * pow(sd, 6.0) * (1.0 - c) * 0.6 * day * sunVis + vec3(0.35, 0.42, 0.55) * pow(max(md, 0.0), 160.0) * night * 0.35;
     float lowSun = (1.0 - smoothstep(0.02, 0.35, u_sun.y)) * smoothstep(-0.08, 0.02, u_sun.y);
     cc += mix(u_sunTint, vec3(1.0, 0.95, 0.85), 0.4) * c * (1.0 - c) * 3.0 * pow(sd, 7.0) * day * sunVis;   // silver lining: thin cloud edges glow near the sun
@@ -162,11 +193,14 @@ void main(){
   gl_Position.z = gl_Position.w;
   // v1.1.3: every star its own brightness, size and tint; they dim and twinkle more near the horizon
   float hs = fract(sin(dot(a_pos, vec3(12.99, 78.23, 37.71))) * 43758.5);
-  float mag = hs * hs * hs;
+  float mag = hs * hs * hs * hs;   // v1.2: steeper: a few bright stars, a great many faint ones
   float lowK = smoothstep(0.02, 0.35, a_pos.y);
   v_tw = (0.25 + 0.75 * mag) * (0.75 + 0.25 * sin(u_clock * (2.0 + 4.0 * (1.0 - lowK)) + a_pos.x * 50.0)) * (0.35 + 0.65 * lowK);
-  v_tint = mix(vec3(1.0, 0.86, 0.72), vec3(0.78, 0.86, 1.0), fract(hs * 7.31));
-  gl_PointSize = (1.2 + 2.2 * mag) * (u_viewH / 900.0) + 0.4;
+  // v1.2 star colours: mostly white, some blue-white, some warm orange (K/M giants) like in a long-exposure photo
+  float ct = fract(hs * 7.31);
+  v_tint = ct < 0.55 ? vec3(0.95, 0.95, 1.0) : ct < 0.78 ? vec3(0.72, 0.82, 1.0) : ct < 0.93 ? vec3(1.0, 0.84, 0.62) : vec3(1.0, 0.68, 0.45);
+  v_tw = max(v_tw * (0.95 + 0.6 * smoothstep(0.0, 0.3, mag)), 0.42 * lowK);   // even the faint ones read on screen
+  gl_PointSize = (1.0 + 3.0 * mag) * (u_viewH / 900.0) + 0.4;
 }
 )";
 const char* STAR_FS = R"(
@@ -590,15 +624,16 @@ namespace sky {
 void init() {
   Rng rng(777);
   std::vector<float> stars;
-  for (int i = 0; i < 260; i++) {
+  for (int i = 0; i < 1800; i++) {   // v1.2: a dense field (was 260): most of them faint, as on a dark mountain night
     float th = rng.next() * TAU, ph = std::acos(rng.next() * 0.85f + 0.15f);
     stars.insert(stars.end(), {std::sin(ph) * std::cos(th), std::cos(ph), std::sin(ph) * std::sin(th)});
   }
   {  // v1.1.3: 900 faint stars crowded into the Milky Way band
     Vec3 nb = Vec3(0.42f, 0.5f, 0.76f).normalized();
     Vec3 t1 = nb.cross({0, 1, 0}).normalized(), t2 = nb.cross(t1);
-    for (int i = 0; i < 900; i++) {
+    for (int i = 0; i < 2600; i++) {   // v1.2: 2600 (was 900), bunched into clouds along the band
       float a = rng.next() * TAU, off = (rng.next() + rng.next() + rng.next() - 1.5f) * 0.22f;
+      if (std::fabs(std::sin(a * 5.0f + 1.3f) * std::sin(a * 13.0f)) < 0.25f && rng.next() < 0.6f) continue;
       Vec3 v = (t1 * std::cos(a) + t2 * std::sin(a) + nb * off).normalized();
       if (v.y < 0.02f) continue;
       stars.insert(stars.end(), {v.x, v.y, v.z});
@@ -931,6 +966,7 @@ void drawSky() {
     s.set1f("u_aurora", a);
     s.set1f("u_meteor", m);
   }
+  s.set1f("u_cloudOn", std::getenv("HW_NOCLOUDS") ? 0.0f : 1.0f);
   glActiveTexture(GL_TEXTURE12);
   glBindTexture(GL_TEXTURE_2D, render::fbmTexture());
   glActiveTexture(GL_TEXTURE0);
@@ -1041,6 +1077,7 @@ void drawStarsAndMist() {
 }
 
 float rainAmount() { return g_rain; }
+float lightningFlash() { return g_flash; }
 float blizzard() { return g_blizzard; }
 float fogBank() { return g_fogBank; }
 
