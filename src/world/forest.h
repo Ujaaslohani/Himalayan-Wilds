@@ -11,6 +11,7 @@ struct Blocker { float x, z, r; };
 namespace forest {
 void exportWeb(const char* path);
 void dbgSlot(const char* file, float x, float z);
+void updatePlantPush(float x, float z, float dt, bool active);   // v1.3.22: undergrowth bends around the player
 bool undergrowthNear(float x, float z, float r);   // a bush / fern / plant within r m
 unsigned rockMaskTexture();   // R8 stony-ground mask over the map (0 until the precompute finishes)
 float detailLevel();

@@ -49,6 +49,7 @@ struct Resident {
   bool working;
   float dance;
   float talkT = 0, lookT = 0, lookX = 0, lookZ = 0, stuckT = 0, lastX = 0, lastZ = 0, slow = 0;
+  float avoidT = 0, avoidYaw = 0; int avoidSide = 0, stuckN = 0;   // v1.3.22: obstacle steering (see moveStep)
   int talkWith = -1;
   bool deliver = false;
   std::vector<P2> path;  // road waypoints toward the final target
@@ -668,6 +669,39 @@ void updateResidents(float dt) {
       }
     }
   moveStep:
+    // v1.3.22: look ahead and steer around what is in the way (huts, walls, racks, trees, rocks) instead of walking into
+    // it and standing there. The probe 1 m ahead is tested against the same collision the walker obeys; if blocked, the
+    // walker turns to the nearest free heading, keeping to one side so it follows the wall round its corner instead of
+    // dithering, and returns to its route once the way toward the goal is clear again.
+    if (r.mode == RM_WALK && r.speed > 0.15f) {
+      auto blocked = [&](float a, float dist) {
+        float hx = r.x + std::sin(a) * dist, hz = r.z + std::cos(a) * dist, ax = hx, az = hz;
+        resolveBuildingCollision(ax, az, 0.32f);
+        forest::resolveTreeCollision(ax, az, 0.32f);
+        return (ax - hx) * (ax - hx) + (az - hz) * (az - hz) > 0.0004f;
+      };
+      if (r.avoidT > 0) {
+        r.avoidT -= dt;
+        r.yaw = turnToward(r.yaw, r.avoidYaw, dt * 6.0f);
+      }
+      if (blocked(r.yaw, 0.6f) || blocked(r.yaw, 1.0f)) {
+        float want = r.yaw;
+        if (r.avoidSide == 0) {   // pick the side that turns least away from the goal
+          float gx2 = r.pathI < r.path.size() ? r.path[r.pathI][0] : r.tx, gz2 = r.pathI < r.path.size() ? r.path[r.pathI][1] : r.tz;
+          float ga = std::atan2(gx2 - r.x, gz2 - r.z), dA = std::remainder(ga - r.yaw, TAU);
+          r.avoidSide = dA >= 0 ? 1 : -1;
+        }
+        bool found = false;
+        for (int k = 1; k <= 7 && !found; k++)
+          for (int sg = 0; sg < 2 && !found; sg++) {
+            int side = sg == 0 ? r.avoidSide : -r.avoidSide;
+            float a = want + side * k * 0.4f;
+            if (!blocked(a, 0.6f) && !blocked(a, 1.0f)) { r.avoidYaw = a; r.avoidT = 0.7f; r.avoidSide = side; found = true; }
+          }
+        if (!found) { r.avoidYaw = want + PI; r.avoidT = 0.8f; }   // boxed in: back out
+        r.yaw = turnToward(r.yaw, r.avoidYaw, dt * 8.0f);
+      } else if (r.avoidT <= 0) r.avoidSide = 0;
+    }
     r.x += std::sin(r.yaw) * r.speed * dt;
     r.z += std::cos(r.yaw) * r.speed * dt;
     // keep personal space: walkers sidestep each other instead of overlapping
@@ -682,7 +716,13 @@ void updateResidents(float dt) {
     if (r.mode == RM_WALK) {
       r.stuckT += dt;
       if (r.stuckT > 1.5f) {
-        if (hypot2(r.x - r.lastX, r.z - r.lastZ) < 0.4f) { r.mode = RM_IDLE; r.t = 0.3f; }
+        // v1.3.22: stuck: first try the other side, then a wide sidestep; only after that give up on the target
+        if (hypot2(r.x - r.lastX, r.z - r.lastZ) < 0.4f) {
+          r.stuckN++;
+          if (r.stuckN == 1) { r.avoidSide = r.avoidSide ? -r.avoidSide : 1; r.avoidYaw = r.yaw + r.avoidSide * 1.6f; r.avoidT = 1.2f; }
+          else if (r.stuckN == 2) { r.avoidYaw = r.yaw + PI * 0.75f * (r.avoidSide ? r.avoidSide : 1); r.avoidT = 1.6f; }
+          else { r.mode = RM_IDLE; r.t = 0.3f; r.stuckN = 0; r.avoidSide = 0; }
+        } else r.stuckN = 0;
         r.stuckT = 0; r.lastX = r.x; r.lastZ = r.z;
       }
     }
@@ -1298,21 +1338,63 @@ void drawResidents() {
     if (!g_dokoMesh[0].valid()) {
       // Himalayan doko: a conical woven bamboo back-basket (wide mouth, narrow foot) with a rim, wrap bands and
       // shoulder straps, filled with what the villager is bringing home: firewood, stone, herbs, or game
+      // v1.3.19: real woven look: 16 vertical stakes standing proud of 13 alternating bamboo weave bands (light/dark),
+      // a dark inner wall seen over the rim, a double lashed rim, a square-ish cross-braced foot, flat shoulder straps
+      // that run from the rim over the shoulders and back down to the foot, and fuller loads
       for (int k = 0; k < 4; k++) {
         Shape d;
         Vec3 c{0, -0.12f, -0.24f};
-        d.tube("#9a7a48", c, 0.2f, 0.12f, 0.58f, 10);
-        d.tube("#6e5330", {c.x, c.y + 0.29f, c.z}, 0.215f, 0.215f, 0.04f, 10);   // rim
-        d.tube("#7d6038", {c.x, c.y + 0.05f, c.z}, 0.185f, 0.18f, 0.03f, 10);    // wrap bands
-        d.tube("#7d6038", {c.x, c.y - 0.15f, c.z}, 0.15f, 0.145f, 0.03f, 10);
-        d.tube("#5c4428", {c.x, c.y - 0.3f, c.z}, 0.11f, 0.11f, 0.03f, 8);      // foot ring
-        for (int sd = -1; sd <= 1; sd += 2) d.rod("#3f2e1e", {sd * 0.11f, 0.17f, -0.1f}, {sd * 0.1f, 0.2f, 0.03f}, 0.018f, 0.018f, 4);  // straps
-        float top = c.y + 0.3f;
-        if (k == 0) for (int i = 0; i < 6; i++) { float a = i * 1.05f, rr = 0.06f + 0.05f * (i & 1);
-            d.rod(i & 1 ? "#6b4423" : "#7a5230", {c.x + std::cos(a) * rr, top - 0.25f, c.z + std::sin(a) * rr}, {c.x + std::cos(a) * rr * 1.3f, top + 0.3f, c.z + std::sin(a) * rr * 1.3f - 0.03f}, 0.035f, 0.03f, 5); }
-        else if (k == 1) for (int i = 0; i < 4; i++) d.ball(i & 1 ? "#8a8580" : "#77726c", {c.x + (i - 1.5f) * 0.08f, top + 0.03f + 0.03f * (i & 1), c.z + 0.04f * ((i * 7) % 3 - 1)}, {0.09f, 0.07f, 0.09f});
-        else if (k == 2) for (int i = 0; i < 5; i++) d.ball(i % 2 ? "#4d7c0f" : "#3f6a12", {c.x + std::cos(i * 1.3f) * 0.1f, top + 0.06f + 0.04f * (i % 3), c.z + std::sin(i * 1.3f) * 0.1f}, {0.11f, 0.09f, 0.11f});
-        else { d.ball("#8b6a4a", {c.x, top + 0.05f, c.z}, {0.2f, 0.1f, 0.17f}); d.ball("#6e523a", {c.x + 0.13f, top + 0.12f, c.z + 0.05f}, {0.07f, 0.06f, 0.1f});
+        const float H = 0.58f, RT = 0.205f, RB = 0.12f;            // mouth / foot radius
+        auto rAt = [&](float y) { float t = (y - (c.y - H * 0.5f)) / H; return RB + (RT - RB) * t; };   // wall radius at height y
+        d.tube("#3a2a18", {c.x, c.y + 0.01f, c.z}, RT - 0.012f, RB - 0.012f, H - 0.02f, 16);            // dark inner wall
+        const int NB = 13;
+        for (int i = 0; i < NB; i++) {                                                                // weave bands
+          float y0 = c.y - H * 0.5f + H * (i + 0.5f) / NB;
+          float r = rAt(y0) + 0.002f;
+          d.tube(i & 1 ? "#8f7044" : "#6f5532", {c.x, y0, c.z}, r + 0.0015f, r - 0.0015f, H / NB * 0.96f, 16);
+        }
+        for (int i = 0; i < 16; i++) {                                                                // vertical stakes
+          float a = i * TAU / 16.0f, ca = std::cos(a), sa = std::sin(a);
+          float yb = c.y - H * 0.5f, yt = c.y + H * 0.5f;
+          d.rod(i & 1 ? "#5e4426" : "#6b4e2c", {c.x + ca * (RB + 0.006f), yb, c.z + sa * (RB + 0.006f)}, {c.x + ca * (RT + 0.007f), yt + 0.012f, c.z + sa * (RT + 0.007f)}, 0.0055f, 0.005f, 3);
+        }
+        d.tube("#5a4226", {c.x, c.y + H * 0.5f + 0.008f, c.z}, RT + 0.016f, RT + 0.012f, 0.035f, 16);   // double rim
+        d.tube("#74562f", {c.x, c.y + H * 0.5f - 0.025f, c.z}, RT + 0.008f, RT + 0.006f, 0.018f, 16);
+        for (int i = 0; i < 8; i++) {                                                                 // rim lashing
+          float a = i * TAU / 8.0f + 0.2f, ca = std::cos(a), sa = std::sin(a);
+          d.rod("#3f2e1e", {c.x + ca * (RT + 0.02f), c.y + H * 0.5f + 0.03f, c.z + sa * (RT + 0.02f)}, {c.x + ca * (RT + 0.012f), c.y + H * 0.5f - 0.03f, c.z + sa * (RT + 0.012f)}, 0.006f, 0.006f, 3);
+        }
+        d.tube("#4c3820", {c.x, c.y - H * 0.5f - 0.01f, c.z}, RB + 0.012f, RB + 0.012f, 0.03f, 10);      // foot ring
+        for (int sd = -1; sd <= 1; sd += 2)                                                             // cross-braced foot
+          d.rod("#4c3820", {c.x + sd * (RB + 0.01f), c.y - H * 0.5f - 0.025f, c.z}, {c.x - sd * (RB + 0.01f) * 0.2f, c.y - H * 0.5f - 0.025f, c.z + (RB + 0.01f)}, 0.009f, 0.009f, 3);
+        for (int sd = -1; sd <= 1; sd += 2) {                                                           // flat shoulder straps
+          Vec3 r0{c.x + sd * 0.1f, c.y + H * 0.5f - 0.02f, c.z + RT * 0.85f};   // rim, against the back
+          Vec3 sh{sd * 0.11f, 0.2f, -0.06f}, fr{sd * 0.12f, 0.14f, 0.06f};     // over the shoulder to the chest
+          Vec3 lo{c.x + sd * 0.12f, c.y - H * 0.3f, c.z + RB * 0.9f};           // back down to the lower basket
+          for (int w = -1; w <= 1; w += 2) {   // two thin rods side by side read as a flat woven strap
+            Vec3 o{0.009f * w, 0, 0};
+            d.rod("#3b2a1a", r0 + o, sh + o, 0.008f, 0.008f, 3);
+            d.rod("#3b2a1a", sh + o, fr + o, 0.008f, 0.008f, 3);
+            d.rod("#3b2a1a", fr + o, lo + o, 0.008f, 0.008f, 3);
+          }
+        }
+        float top = c.y + H * 0.5f;
+        if (k == 0) {   // firewood: a packed bundle of split logs, pale cut ends, tied with a rope
+          for (int i = 0; i < 11; i++) {
+            float a = i * 2.4f, rr = 0.03f + 0.11f * std::fmod(i * 0.37f, 1.0f), len = 0.5f + 0.18f * std::fmod(i * 0.61f, 1.0f);
+            Vec3 b0{c.x + std::cos(a) * rr, top - 0.3f, c.z + std::sin(a) * rr}, b1{c.x + std::cos(a) * rr * 1.25f, top - 0.3f + len, c.z + std::sin(a) * rr * 1.25f - 0.04f};
+            d.rod(i % 3 == 0 ? "#3e2a18" : i % 3 == 1 ? "#4f3620" : "#5c4430", b0, b1, 0.028f, 0.024f, 5);   // bark
+            d.ball("#a88a5e", b1, {0.022f, 0.008f, 0.022f});   // cut end
+          }
+        } else if (k == 1) {   // stone: a heap of rounded river stones
+          for (int i = 0; i < 9; i++) { float a = i * 2.1f, rr = i < 5 ? 0.1f : 0.04f;
+            d.ball(i % 3 == 0 ? "#8a8580" : i % 3 == 1 ? "#77726c" : "#9a948c", {c.x + std::cos(a) * rr, top + 0.02f + (i >= 5 ? 0.07f : 0.0f), c.z + std::sin(a) * rr}, {0.075f + 0.02f * (i & 1), 0.06f, 0.07f}); }
+        } else if (k == 2) {   // herbs: leafy bunches spilling over the rim, with stems
+          for (int i = 0; i < 9; i++) { float a = i * 1.9f, rr = 0.04f + 0.08f * (i & 1);
+            Vec3 p{c.x + std::cos(a) * rr, top + 0.06f + 0.05f * (i % 3), c.z + std::sin(a) * rr};
+            d.rod("#556b2f", {p.x * 0.6f + c.x * 0.4f, top - 0.1f, p.z * 0.6f + c.z * 0.4f}, p, 0.008f, 0.006f, 3);
+            d.ball(i % 3 == 0 ? "#4d7c0f" : i % 3 == 1 ? "#3f6a12" : "#5b8a1e", p, {0.09f, 0.06f, 0.09f}); }
+        } else { d.ball("#8b6a4a", {c.x, top + 0.05f, c.z}, {0.2f, 0.1f, 0.17f}); d.ball("#6e523a", {c.x + 0.13f, top + 0.12f, c.z + 0.05f}, {0.07f, 0.06f, 0.1f});
                for (int sd = -1; sd <= 1; sd += 2) d.rod("#5a4232", {c.x + sd * 0.1f, top + 0.05f, c.z - 0.05f}, {c.x + sd * 0.16f, top + 0.35f, c.z - 0.1f}, 0.02f, 0.012f, 4); }
         g_dokoMesh[k] = uploadMesh(d.build(false));
       }

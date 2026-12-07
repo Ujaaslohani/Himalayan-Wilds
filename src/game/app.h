@@ -8,6 +8,7 @@ extern const Cost RECRUIT_COST_CARPENTER, RECRUIT_COST_HERBALIST, RECRUIT_COST_B
 namespace app {
 void init();
 void newGame();
+void refreshWorld();
 bool continueGame(int slot = -1);
 extern int g_pendingContinue;   // slot to load at the start of the next frame (behind a loading screen), -2 none
 int latestSlot();

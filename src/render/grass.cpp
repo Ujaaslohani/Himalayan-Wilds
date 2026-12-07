@@ -21,6 +21,7 @@
 #include "../platform/platform.h"
 #include "../game/season.h"
 #include <vector>
+#include <array>
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
@@ -36,10 +37,13 @@ const char* GRASS_VS = R"(
 layout(location=0) in vec2 a_pos;
 layout(location=1) in vec4 a_m;    // v1.3.12: 3D clump mesh: local position (height 1) + across-blade -1..1
 layout(location=2) in vec4 a_mn;   //          blade normal + per-blade random
-uniform float u_mesh;              // 1: this ring draws real 3D blade clumps (tools/make_grass_clump.py)
+uniform float u_mesh;
+uniform float u_meshSpread;       // v1.3.17: clump footprint multiplier (mid ring: wider tufts close the gaps of its sparser grid)              // 1: this ring draws real 3D blade clumps (tools/make_grass_clump.py)
 layout(location=6) in vec4 a_b0;
 layout(location=7) in vec4 a_b1;
 uniform sampler2D u_bake;
+uniform sampler2D u_clear;   // v1.3.24: 1 inside the player's stone paths (camera-centred 128 m window)
+uniform vec3 u_clearO;       // window origin x, z and size
 uniform vec4 u_grid;
 uniform vec4 u_ring;
 uniform float u_ringIn;  // fade width at the inner edge (= the previous ring's outer fade, so the two cross-fade exactly)
@@ -77,6 +81,15 @@ void main(){
   if (rkm > 0.2 && fract(h.x * 41.3 + h.w * 7.1) < smoothstep(0.2, 0.6, rkm) * 0.85) { kill(); return; }
   grow *= 1.0 - 0.4 * smoothstep(0.2, 0.7, rkm);
   if (grow < 0.02) { kill(); return; }
+  // v1.3.24: no grass on roads and trails (the same baked road mask the ground is painted with, so the grass edge
+  // follows the painted road; a per-clump threshold gives a ragged natural verge) or on stone paths the player laid
+  {
+    vec2 gq = (p - u_grid.xx) / u_grid.y;
+    float rd = textureLod(u_bake, gq / (u_grid.z - 1.0), 0.0).a;
+    if (rd > 0.18 + 0.3 * fract(h.w * 23.7 + h.x * 5.1)) { kill(); return; }
+    vec2 cu = (p - u_clearO.xy) / u_clearO.z;
+    if (cu.x > 0.0 && cu.y > 0.0 && cu.x < 1.0 && cu.y < 1.0 && textureLod(u_clear, cu, 0.0).r > 0.5) { kill(); return; }
+  }
   float base = a_b0.y;
   vec4 cc = u_viewProj * vec4(p.x, base + 0.3, p.y, 1.0);
   float m = cc.w * 1.15 + 1.5;
@@ -146,12 +159,12 @@ void main(){
     // v1.3.12: real blades. Each clump is the same 26-blade mesh, turned, scaled and leaning its own way; past ~5 m
     // a share of the blades folds away (each blade by its own random, so the tuft thins evenly, never pops)
     float Hm = H * mix(0.75, 1.15, h.z);
-    float keep = 1.0 - smoothstep(mix(u_ring.y, u_ring.z, 0.45), u_ring.z, d) * 0.5;   // v1.3.13: each mesh ring thins in its outer half
+    float keep = 1.0 - smoothstep(mix(u_ring.y, u_ring.z, 0.45), u_ring.z, d) * 0.35;   // v1.3.17: thins less (35%): the near ring ends as full as the mid ring starts   // v1.3.13: each mesh ring thins in its outer half
     if (a_mn.w > keep) Hm = 0.0;
     t = clamp(a_m.y, 0.0, 1.0);
     vec2 lp = vec2(a_m.x * side.x - a_m.z * side.y, a_m.x * side.y + a_m.z * side.x);
     vec2 bl = lean * (0.6 + 0.8 * a_mn.w);
-    xz = p + lp * Hm * mix(1.3, 1.7, h.y) + bl * Hm * t * t;
+    xz = p + lp * Hm * mix(1.3, 1.7, h.y) * u_meshSpread + bl * Hm * t * t;
     y = base + Hm * t * (1.0 - 0.25 * t * length(bl));
     vec2 ln = vec2(a_mn.x * side.x - a_mn.z * side.y, a_mn.x * side.y + a_mn.z * side.x);
     mN = normalize(vec3(ln.x, a_mn.y, ln.y));
@@ -495,7 +508,7 @@ void main(){
 )";
 
 GLuint g_vao = 0, g_vbo = 0, g_leafVao = 0, g_leafVbo = 0;
-GLuint g_meshVbo = 0; int g_meshN = 0, g_meshN1 = 0;   // v1.3.12: 3D blade clump; v1.3.13: + mid clump (10 wider blades) after it
+GLuint g_meshVbo = 0; int g_meshN = 0, g_meshN1 = 0, g_meshN2 = 0;   // v1.3.12: 3D blade clump; v1.3.13: + mid clump (10 wider blades) after it
 GLuint g_grassTex = 0;
 const bool g_farBlades = std::getenv("HW_FARGRASS") != nullptr;  // HW_FARGRASS=1: old far blade rings back  // assets/textures/grass_atlas.png: 8 real blades + 4 composed clumps (built offline from Foliage001)
 Texture g_density;
@@ -507,6 +520,92 @@ struct Ring { float spacing, rIn, rOut, fade, width, height, density; };
 
 std::vector<uint8_t> g_densCpu;
 const int GT = 64;
+// ---- v1.3.18: GPU grass culling. Each visible tile's instances go through a compute pass first: anything the vertex
+// shader would throw away anyway (outside this ring's band, thinned by density or the ring-edge dither, off screen) is
+// dropped before any vertex work, and the survivors are drawn with an indirect command. Before this ~4M grass
+// vertices per frame were shaded and then discarded (16 ms of a laptop P600's frame).
+const char* GRASS_CULL_CS = R"(
+layout(local_size_x = 64) in;
+struct GI { vec4 b0; vec4 b1; };
+layout(std430, binding = 0) readonly buffer InB { GI inst[]; };
+layout(std430, binding = 1) writeonly buffer OutB { GI outI[]; };
+layout(std430, binding = 2) buffer CmdB { uint cmd[]; };
+uniform uint u_n, u_out0, u_cmd;
+uniform vec3 u_cp;
+uniform vec4 u_ring;
+uniform float u_ringIn, u_dens;
+uniform mat4 u_vp;
+void main(){
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= u_n) return;
+  GI g = inst[i];
+  vec2 p = g.b0.xz; vec4 h = g.b1;
+  float d = distance(p, u_cp.xz);
+  if (d > u_ring.z || d < u_ring.y - u_ringIn) return;
+  if (h.z > g.b0.w * u_dens) return;
+  float fade = u_ring.w;
+  float ringK = (1.0 - smoothstep(u_ring.z - fade, u_ring.z, d)) * (u_ring.y > 0.0 ? smoothstep(u_ring.y - u_ringIn, u_ring.y, d) : 1.0);
+  if (fract(h.x * 17.31 + h.z * 5.77 + h.w * 3.3) > ringK) return;
+  vec4 cc = u_vp * vec4(p.x, g.b0.y + 0.3, p.y, 1.0);
+  float m = cc.w * 1.15 + 1.5;
+  if (cc.w < -1.0 || abs(cc.x) > m || cc.y > m * 1.2 + 2.0 || cc.y < -m * 1.2 - 2.0) return;
+  uint k = atomicAdd(cmd[u_cmd * 4u + 1u], 1u);
+  outI[u_out0 + k] = g;
+}
+)";
+GLuint g_gcProg = 0, g_gcOut = 0, g_gcCmd = 0;
+size_t g_gcOutCap = 0, g_gcCmdCap = 0;
+int g_gcState = -1;   // -1 unknown, 0 off, 1 on
+bool gcAvailable() {
+  if (g_gcState < 0) {
+    g_gcState = 0;
+    if (gfx::hasCompute() && !std::getenv("HW_NOGRASSCULL")) {
+      g_gcProg = gfx::compileCompute(GRASS_CULL_CS);
+      if (g_gcProg) { g_gcState = 1; std::printf("grass gpu culling: on\n"); }
+    }
+  }
+  return g_gcState == 1;
+}
+
+// v1.3.24: stone paths the player laid: rotated 2 m squares, rasterised into a 256x256 mask (0.5 m texels) around the
+// camera; rebuilt when the paths change or the camera has moved 24 m
+std::vector<std::array<float, 4>> g_clearRects;   // x, z, rotation, half size
+bool g_clearDirty = true;
+GLuint g_clearTex = 0;
+float g_clearX0 = 0, g_clearZ0 = 0;
+const float CLEAR_SPAN = 128.0f;
+const int CLEAR_N = 256;
+void updateClearMask(float cx, float cz) {
+  float ox = cx - CLEAR_SPAN * 0.5f, oz = cz - CLEAR_SPAN * 0.5f;
+  if (!g_clearDirty && g_clearTex && std::fabs(ox - g_clearX0) < 24 && std::fabs(oz - g_clearZ0) < 24) return;
+  g_clearDirty = false;
+  ox = std::floor(ox / 8) * 8; oz = std::floor(oz / 8) * 8;
+  g_clearX0 = ox; g_clearZ0 = oz;
+  std::vector<uint8_t> m((size_t)CLEAR_N * CLEAR_N, 0);
+  const float tx = CLEAR_SPAN / CLEAR_N;
+  for (auto& r : g_clearRects) {
+    float c = std::cos(r[2]), sn = std::sin(r[2]), hs = r[3] + 0.1f, rad = hs * 1.42f;
+    int i0 = (int)std::floor((r[0] - rad - ox) / tx), i1 = (int)std::ceil((r[0] + rad - ox) / tx);
+    int j0 = (int)std::floor((r[1] - rad - oz) / tx), j1 = (int)std::ceil((r[1] + rad - oz) / tx);
+    for (int j = std::max(0, j0); j <= std::min(CLEAR_N - 1, j1); j++)
+      for (int i = std::max(0, i0); i <= std::min(CLEAR_N - 1, i1); i++) {
+        float wx = ox + (i + 0.5f) * tx - r[0], wz = oz + (j + 0.5f) * tx - r[1];
+        float lx = wx * c - wz * sn, lz = wx * sn + wz * c;
+        if (std::fabs(lx) < hs && std::fabs(lz) < hs) m[(size_t)j * CLEAR_N + i] = 255;
+      }
+  }
+  if (!g_clearTex) glGenTextures(1, &g_clearTex);
+  glActiveTexture(GL_TEXTURE24);
+  glBindTexture(GL_TEXTURE_2D, g_clearTex);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, CLEAR_N, CLEAR_N, 0, GL_RED, GL_UNSIGNED_BYTE, m.data());
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glActiveTexture(GL_TEXTURE0);
+}
+
 struct GTile { GLuint vbo = 0; int n = 0; uint64_t used = 0; size_t bytes = 0; };
 std::unordered_map<uint64_t, GTile> g_tiles;
 size_t g_tileBytes = 0;
@@ -741,6 +840,11 @@ void init() {
         if (mb.size() >= o1 + 4) { std::memcpy(&n1, mb.data() + o1, 4); if (n1 < 0 || mb.size() < o1 + 4 + (size_t)n1 * 32) n1 = 0; }
         std::vector<uint8_t> vb(mb.begin() + 4, mb.begin() + o1);
         if (n1 > 0) vb.insert(vb.end(), mb.begin() + o1 + 4, mb.begin() + o1 + 4 + (size_t)n1 * 32);
+        int32_t n2 = 0;   // v1.3.19: far clump (5 broad blades) for the 16-54 m ring
+        size_t o2 = o1 + 4 + (size_t)n1 * 32;
+        if (n1 > 0 && mb.size() >= o2 + 4) { std::memcpy(&n2, mb.data() + o2, 4); if (n2 < 0 || mb.size() < o2 + 4 + (size_t)n2 * 32) n2 = 0; }
+        if (n2 > 0) vb.insert(vb.end(), mb.begin() + o2 + 4, mb.begin() + o2 + 4 + (size_t)n2 * 32);
+        g_meshN2 = n2;
         glGenBuffers(1, &g_meshVbo);
         glBindBuffer(GL_ARRAY_BUFFER, g_meshVbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)vb.size(), vb.data(), GL_STATIC_DRAW);
@@ -784,17 +888,22 @@ void draw() {
   const float cs = g_grassTex ? 1.6f : 1.0f;  // clump cards carry 15-30 blades each: fewer far instances for the same density
   // 3D blades only within ~48 m: beyond that the photo grass on the ground carries the look (Far Cry-style)
   // v1.3.12: ring 0 = real 3D blade clumps out to ~10 m; photo cards from there
-  const float RM = g_meshN ? 9.0f : 0.0f;
+  static const float forceNear = std::getenv("HW_GRASSNEAR") ? (float)std::atof(std::getenv("HW_GRASSNEAR")) : 0.0f;   // test hook
+  const float RM = g_meshN ? (forceNear > 0 ? forceNear : g_budgetGrassNear) : 0.0f;   // v1.3.21: 8 m, 5 m while the GPU budget is at level 2+
+  // v1.3.17: the mid 3D ring ends at 16 m (was ~24 m at 0.30 m spacing: 16 ms of grass on a laptop P600, ~4x the clumps)
+  const float RM2 = g_meshN1 ? 16.0f : clampf(Rn * 0.25f, 22.0f, 26.0f);
   Ring rings[5] = {
-      {0.24f, 0, std::max(RM, 0.1f), 3, 0.055f, 0.95f, 1.0f},
+      {0.24f, 0, std::max(RM, 0.1f), std::max(1.0f, std::min(6.0f, RM - 2.0f)), 0.055f, 0.95f, 1.0f},   // v1.3.21: the blend never reaches the first 2 m   // v1.3.19: 6 m cross-fade into the mid ring (v1.3.17: 4.5, before 3)
       // v1.3.13: with the mid clump this ring is 3D blades too (10 wider blades per clump): no switch to flat cards at 9 m
-      g_meshN1 ? Ring{0.30f, RM, clampf(Rn * 0.25f, 22.0f, 26.0f), 6, 0.055f, 0.95f, 1.0f}
+      g_meshN1 ? Ring{0.42f, RM, RM2, 8, 0.055f, 0.95f, 1.0f}   // v1.3.19: 8 m cross-fade into the far 3D ring
                : Ring{g_grassTex ? 0.26f : 0.17f, RM, clampf(Rn * 0.25f, 22.0f, 26.0f), 6, 0.055f, 0.85f, 1.0f},   // 0.9.73: grass 15% shorter  // dense grass always reaches 22-26 m  // whole-plant cards: ~2.3x fewer near instances
       // outer edge: a long 22 m thinning band ending under the haze, so the edge of the 3D grass never reads as a line
       // of blades appearing in front of the player
       // bigger clumps: 4.9x fewer per m2 than the near ring, so each covers ~2x the area and the ground doesn't
       // suddenly look sparse past the hand-over
-      {0.36f * cs, clampf(Rn * 0.25f, 22.0f, 26.0f), g_farBlades ? Rn * 0.55f : clampf(Rn * 0.6f, 50.0f, 58.0f), 22, 0.1f, 1.2f, 1.0f},
+      // v1.3.19: 3D too (far clump, 5 broad blades) when the mesh has it: same look as the near grass, no flat photo cards
+      g_meshN2 ? Ring{0.5f, RM2, g_farBlades ? Rn * 0.55f : clampf(Rn * 0.6f, 50.0f, 58.0f), 22, 0.1f, 0.95f, 1.0f}
+               : Ring{0.36f * cs, RM2, g_farBlades ? Rn * 0.55f : clampf(Rn * 0.6f, 50.0f, 58.0f), 22, 0.1f, 1.2f, 1.0f},
       // far tufts: 3 crossed untextured triangles per instance (~3 tris), from inside the 3D grass's thinning band out
       // to ~150 m, so distant meadows keep a broken grassy surface instead of a flat ground texture
       g_farBlades ? Ring{1.15f * cs, Rn * 0.55f, R, 14, 0.34f, 1.1f, 0.9f}
@@ -807,6 +916,11 @@ void draw() {
   s.set1i("u_grassTex", 5);
   s.set1i("u_waterLv", 21);
   s.set1i("u_rockMask", 30);
+  updateClearMask(render::cam.pos.x, render::cam.pos.z);
+  s.set1i("u_clear", 24);
+  s.set3f("u_clearO", g_clearX0, g_clearZ0, CLEAR_SPAN);
+  glActiveTexture(GL_TEXTURE24);
+  glBindTexture(GL_TEXTURE_2D, g_clearTex);
   glActiveTexture(GL_TEXTURE30);
   glBindTexture(GL_TEXTURE_2D, forest::rockMaskTexture());
   glActiveTexture(GL_TEXTURE0);
@@ -829,8 +943,9 @@ void draw() {
     if (ri == 0 && !g_meshN) continue;
     const Ring& r = rings[ri];
     const int rl = std::max(0, ri - 1);   // the ring's old index (shader rules: >1.5 = outer rings)
-    const bool meshRing = ri == 0 || (ri == 1 && g_meshN1 > 0);
+    const bool meshRing = ri == 0 || (ri == 1 && g_meshN1 > 0) || (ri == 2 && g_meshN2 > 0);
     s.set1f("u_mesh", meshRing ? 1.0f : 0.0f);
+    s.set1f("u_meshSpread", ri == 1 ? 1.6f : ri == 2 ? 2.1f : 1.0f);
     // far ring draws the same photo clumps as the near rings (sparser): plain triangle tufts there changed style at
     // the hand-over and the player saw grass "turn into" proper grass. HW_TUFTS=1 brings the triangle tufts back.
     static const bool useTufts = std::getenv("HW_TUFTS") != nullptr;
@@ -869,6 +984,15 @@ void draw() {
       for (int i = 0; i < n && i < 8; i++) { u[i * 4] = tr[i * 3]; u[i * 4 + 1] = tr[i * 3 + 1]; u[i * 4 + 2] = tr[i * 3 + 2]; }
       glUniform4fv(s.loc("u_tramp"), 8, u);
     }
+    // v1.3.18: GPU culling path (all triangle-list rings; the old strip blades keep the direct path)
+    int vFirst = 0, vCount = 0;
+    if (ri == 0) { vFirst = 0; vCount = g_meshN; }
+    else if (meshRing) { vFirst = ri == 2 ? g_meshN + g_meshN1 : g_meshN; vCount = ri == 2 ? g_meshN2 : g_meshN1; }
+    else if (tuft) { vFirst = 21; vCount = 9; }
+    else if (g_grassTex) { vFirst = 30; vCount = 18; }
+    const bool useGc = vCount > 0 && gcAvailable();
+    struct GcT { GLuint vbo; int n; };
+    std::vector<GcT> gcTiles;
     float ts = GT * r.spacing;
     int tx0 = (int)std::floor((cam.pos.x - r.rOut) / ts), tx1 = (int)std::floor((cam.pos.x + r.rOut) / ts);
     int tz0 = (int)std::floor((cam.pos.z - r.rOut) / ts), tz1 = (int)std::floor((cam.pos.z + r.rOut) / ts);
@@ -900,17 +1024,63 @@ void draw() {
         GTile* tp = tileFor(ri, r.spacing, tx, tz, false, urgent);
         if (!tp || tp->n <= 0) continue;
         GTile& t = *tp;
+        if (useGc) { gcTiles.push_back({t.vbo, t.n}); g_lastBlades += t.n; continue; }
         glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
         glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, 32, (void*)0);
         glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, 32, (void*)16);
         if (ri == 0) glDrawArraysInstanced(GL_TRIANGLES, 0, g_meshN, t.n);
-        else if (meshRing) glDrawArraysInstanced(GL_TRIANGLES, g_meshN, g_meshN1, t.n);
+        else if (meshRing) glDrawArraysInstanced(GL_TRIANGLES, ri == 2 ? g_meshN + g_meshN1 : g_meshN, ri == 2 ? g_meshN2 : g_meshN1, t.n);
         else if (tuft) glDrawArraysInstanced(GL_TRIANGLES, 21, 9, t.n);
         else if (g_grassTex) glDrawArraysInstanced(GL_TRIANGLES, 30, 18, t.n);  // v1.3.7: three leaning clump cards (were one card turned to the camera: a starburst seen from above)
         else glDrawArraysInstanced(GL_TRIANGLE_STRIP, ri == 0 ? 0 : 7, ri == 0 ? 7 : 5, t.n);  // all outer rings: tapered 5-vertex blades (3-vertex read as flat triangles)
         gfx::drawCalls++;
         g_lastBlades += t.n;
       }
+    if (useGc && !gcTiles.empty()) {
+      size_t total = 0;
+      for (auto& g : gcTiles) total += (size_t)g.n;
+      if (!g_gcOut) { glGenBuffers(1, &g_gcOut); glGenBuffers(1, &g_gcCmd); }
+      if (total > g_gcOutCap) {
+        g_gcOutCap = std::max(total * 3 / 2, (size_t)65536);
+        glBindBuffer(GL_ARRAY_BUFFER, g_gcOut);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_gcOutCap * 32), nullptr, GL_DYNAMIC_DRAW);
+      }
+      // one command per tile: {vertex count, instance count (filled by the cull pass), first vertex, base instance}
+      std::vector<uint32_t> cmds(gcTiles.size() * 4);
+      uint32_t off = 0;
+      for (size_t k = 0; k < gcTiles.size(); k++) { cmds[k * 4] = (uint32_t)vCount; cmds[k * 4 + 1] = 0; cmds[k * 4 + 2] = (uint32_t)vFirst; cmds[k * 4 + 3] = off; off += (uint32_t)gcTiles[k].n; }
+      glBindBuffer(gfx::DRAW_INDIRECT_BUFFER, g_gcCmd);
+      if (cmds.size() * 4 > g_gcCmdCap) { g_gcCmdCap = std::max(cmds.size() * 4 * 2, (size_t)4096); glBufferData(gfx::DRAW_INDIRECT_BUFFER, (GLsizeiptr)g_gcCmdCap, nullptr, GL_DYNAMIC_DRAW); }
+      glBufferSubData(gfx::DRAW_INDIRECT_BUFFER, 0, (GLsizeiptr)(cmds.size() * 4), cmds.data());
+      glUseProgram(g_gcProg);
+      static GLint lN = glGetUniformLocation(g_gcProg, "u_n"), lO = glGetUniformLocation(g_gcProg, "u_out0"), lC = glGetUniformLocation(g_gcProg, "u_cmd"),
+                   lCp = glGetUniformLocation(g_gcProg, "u_cp"), lR = glGetUniformLocation(g_gcProg, "u_ring"), lRi = glGetUniformLocation(g_gcProg, "u_ringIn"),
+                   lD = glGetUniformLocation(g_gcProg, "u_dens"), lVp = glGetUniformLocation(g_gcProg, "u_vp");
+      glUniform3f(lCp, cam.pos.x, cam.pos.y, cam.pos.z);
+      glUniform4f(lR, r.spacing, r.rIn, r.rOut, r.fade);
+      glUniform1f(lRi, tuft ? 14.0f : ri > 0 ? rings[ri - 1].fade : r.fade);
+      glUniform1f(lD, r.density * snowK);
+      glUniformMatrix4fv(lVp, 1, GL_FALSE, cam.viewProj.m);
+      glBindBufferBase(gfx::SHADER_STORAGE_BUFFER, 1, g_gcOut);
+      glBindBufferBase(gfx::SHADER_STORAGE_BUFFER, 2, g_gcCmd);
+      off = 0;
+      for (size_t k = 0; k < gcTiles.size(); k++) {
+        glBindBufferBase(gfx::SHADER_STORAGE_BUFFER, 0, gcTiles[k].vbo);
+        glUniform1ui(lN, (GLuint)gcTiles[k].n); glUniform1ui(lO, off); glUniform1ui(lC, (GLuint)k);
+        gfx::dispatchCompute((GLuint)((gcTiles[k].n + 63) / 64), 1, 1);
+        off += (uint32_t)gcTiles[k].n;
+      }
+      gfx::memoryBarrier(gfx::SHADER_STORAGE_BARRIER | gfx::COMMAND_BARRIER | gfx::VERTEX_ATTRIB_BARRIER);
+      s.use();
+      glBindVertexArray(g_bladeVao);
+      glBindBuffer(GL_ARRAY_BUFFER, g_gcOut);
+      glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, 32, (void*)0);
+      glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, 32, (void*)16);
+      glBindBuffer(gfx::DRAW_INDIRECT_BUFFER, g_gcCmd);
+      for (size_t k = 0; k < gcTiles.size(); k++) { gfx::drawArraysIndirect(GL_TRIANGLES, (const void*)(uintptr_t)(k * 16)); gfx::drawCalls++; }
+      glBindBuffer(gfx::DRAW_INDIRECT_BUFFER, 0);
+      for (int b = 0; b < 3; b++) glBindBufferBase(gfx::SHADER_STORAGE_BUFFER, b, 0);
+    }
   }
   g_syncBuilds = 0;
   for (int ri = 0; ri < 5; ri++) {
@@ -985,6 +1155,8 @@ void draw() {
 
 int bladeCount() { return g_lastBlades; }
 unsigned litterMaskTexture() { return g_litterMask.id; }
+
+void setClearRects(const std::vector<std::array<float, 4>>& r) { g_clearRects = r; g_clearDirty = true; }
 
 float bloom() {
   float summer = clampf(1 - season.spring - season.autumn - season.snow, 0, 1);

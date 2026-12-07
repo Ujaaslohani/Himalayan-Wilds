@@ -378,6 +378,30 @@ vec3 grassRatio(vec2 xz, float y, float wet){
 // the near-ground cache bake (CACHE_BAKE: full detail regardless of camera distance)
 float g_hgt = 0.85;   // v1.3: blended surface height of the ground material (1 = top), stored in the cache for parallax
 float gH(vec2 uv, float layer){ return texture(u_groundH, vec3(uv, layer)).r; }
+// v1.3.24: anti-tiling for the close-up photo ground (it repeated every 2 m on a straight grid, visible as rows of the
+// same clumps and stones on bare forest floor, trails and dirt). A slow noise picks a variant index per ~2 m patch;
+// each variant samples the texture rotated and shifted, and neighbouring variants cross-fade (contrast-aware blend),
+// so no two patches line up. Derivatives come from the world position outside any branch (no mip seams).
+vec2 g_dwx, g_dwy;   // dFdx/dFdy of the world xz, set before the material branches
+vec4 stVar(float i){ float a = i * 2.39996; vec2 o = fract(sin(vec2(3.1, 7.7) * (i + 1.3)) * 43758.5453) * 8.0; return vec4(cos(a), sin(a), o); }
+vec3 gTex(vec2 wxz, float sc, float L){
+  vec2 uv = wxz * sc, dx = g_dwx * sc, dy = g_dwy * sc;
+  float l = vnoise(wxz * 0.055 + L * 3.1) * 6.0, ia = floor(l), f = fract(l);
+  vec4 va = stVar(ia), vb = stVar(ia + 1.0);
+  mat2 Ra = mat2(va.x, va.y, -va.y, va.x), Rb = mat2(vb.x, vb.y, -vb.y, vb.x);
+  vec3 a = textureGrad(u_ground, vec3(Ra * uv + va.zw, L), Ra * dx, Ra * dy).rgb;
+  vec3 b = textureGrad(u_ground, vec3(Rb * uv + vb.zw, L), Rb * dx, Rb * dy).rgb;
+  return mix(a, b, smoothstep(0.2, 0.8, f - 0.1 * dot(a - b, vec3(1.0))));
+}
+float gHs(vec2 wxz, float sc, float L){
+  vec2 uv = wxz * sc, dx = g_dwx * sc, dy = g_dwy * sc;
+  float l = vnoise(wxz * 0.055 + L * 3.1) * 6.0, ia = floor(l), f = fract(l);
+  vec4 va = stVar(ia), vb = stVar(ia + 1.0);
+  mat2 Ra = mat2(va.x, va.y, -va.y, va.x), Rb = mat2(vb.x, vb.y, -vb.y, vb.x);
+  float a = textureGrad(u_groundH, vec3(Ra * uv + va.zw, L), Ra * dx, Ra * dy).r;
+  float b = textureGrad(u_groundH, vec3(Rb * uv + vb.zw, L), Rb * dx, Rb * dy).r;
+  return mix(a, b, smoothstep(0.2, 0.8, f));
+}
 void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3 nb, out float road){
   g_hgt = 0.85;
   vec4 b = texture(u_bake, cell / (u_grid.z - 1.0));
@@ -458,22 +482,22 @@ void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3
     {
       if (wForest > 0.01 && fadeG > 0.01) {
         float k = smoothstep(0.35, 0.65, vnoise(wp.xz * 0.21));  // patches of fresh litter among the older floor
-        vec3 f = mix(texture(u_ground, vec3(uv, 0.0)).rgb, texture(u_ground, vec3(wp.xz * 0.6, 5.0)).rgb, k) * 1.0;
+        vec3 f = mix(gTex(wp.xz, 0.5, 0.0), gTex(wp.xz, 0.6, 5.0), k) * 1.0;
         sc = mix(sc, f * macro, wForest * 0.85 * fadeG);
-        g_hgt = mix(g_hgt, mix(gH(uv, 0.0), gH(wp.xz * 0.6, 5.0), k), wForest * 0.85 * fadeG);
+        g_hgt = mix(g_hgt, mix(gHs(wp.xz, 0.5, 0.0), gHs(wp.xz, 0.6, 5.0), k), wForest * 0.85 * fadeG);
       }
-      if (wMud > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv, 1.0)).rgb * macro, wMud * 0.8 * fadeG); g_hgt = mix(g_hgt, gH(uv, 1.0), wMud * 0.8 * fadeG); }
-      if (wTrail > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv, 2.0)).rgb * macro, wTrail * 0.75 * fadeG); g_hgt = mix(g_hgt, gH(uv, 2.0), wTrail * 0.75 * fadeG); }
-      if (wDirt > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv, 3.0)).rgb * macro, wDirt * 0.8 * fadeG); g_hgt = mix(g_hgt, gH(uv, 3.0), wDirt * 0.8 * fadeG); }
-      if (wScree > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv * 0.8, 4.0)).rgb * macro, wScree * 0.8 * fadeG); g_hgt = mix(g_hgt, gH(uv * 0.8, 4.0), wScree * 0.8 * fadeG); }
-      if (wSlab > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv * 0.6, 11.0)).rgb * macro, wSlab * 0.85 * fadeG); g_hgt = mix(g_hgt, gH(uv * 0.6, 11.0), wSlab * 0.85 * fadeG); }
-      if (wShore > 0.01) { sc = mix(sc, texture(u_ground, vec3(uv, 10.0)).rgb * macro * mix(1.0, 0.7, smoothstep(0.5, 0.0, wp.y - wv.r)), wShore * 0.85 * fadeG); g_hgt = mix(g_hgt, gH(uv, 10.0), wShore * 0.85 * fadeG); }
+      if (wMud > 0.01) { sc = mix(sc, gTex(wp.xz, 0.5, 1.0) * macro, wMud * 0.8 * fadeG); g_hgt = mix(g_hgt, gHs(wp.xz, 0.5, 1.0), wMud * 0.8 * fadeG); }
+      if (wTrail > 0.01) { sc = mix(sc, gTex(wp.xz, 0.5, 2.0) * macro, wTrail * 0.75 * fadeG); g_hgt = mix(g_hgt, gHs(wp.xz, 0.5, 2.0), wTrail * 0.75 * fadeG); }
+      if (wDirt > 0.01) { sc = mix(sc, gTex(wp.xz, 0.5, 3.0) * macro, wDirt * 0.8 * fadeG); g_hgt = mix(g_hgt, gHs(wp.xz, 0.5, 3.0), wDirt * 0.8 * fadeG); }
+      if (wScree > 0.01) { sc = mix(sc, gTex(wp.xz, 0.4, 4.0) * macro, wScree * 0.8 * fadeG); g_hgt = mix(g_hgt, gHs(wp.xz, 0.4, 4.0), wScree * 0.8 * fadeG); }
+      if (wSlab > 0.01) { sc = mix(sc, gTex(wp.xz, 0.3, 11.0) * macro, wSlab * 0.85 * fadeG); g_hgt = mix(g_hgt, gHs(wp.xz, 0.3, 11.0), wSlab * 0.85 * fadeG); }
+      if (wShore > 0.01) { sc = mix(sc, gTex(wp.xz, 0.5, 10.0) * macro * mix(1.0, 0.7, smoothstep(0.5, 0.0, wp.y - wv.r)), wShore * 0.85 * fadeG); g_hgt = mix(g_hgt, gHs(wp.xz, 0.5, 10.0), wShore * 0.85 * fadeG); }
       if (uw > 0.01) {
         // stony beds: clean gravel in rivers, gravel with patches of moss in lakes
-        vec3 bed = texture(u_ground, vec3(uv * 0.8, 10.0)).rgb;
-        if (wv.g > 0.8) bed = mix(bed, texture(u_ground, vec3(uv * 0.7, 6.0)).rgb, smoothstep(0.45, 0.7, vnoise(wp.xz * 0.15)) * 0.8);
+        vec3 bed = gTex(wp.xz, 0.4, 10.0);
+        if (wv.g > 0.8) bed = mix(bed, gTex(wp.xz, 0.35, 6.0), smoothstep(0.45, 0.7, vnoise(wp.xz * 0.15)) * 0.8);
         sc = mix(sc, bed * macro * 0.85, uw * 0.85 * fadeG);
-        g_hgt = mix(g_hgt, gH(uv * 0.8, 10.0), uw * 0.85 * fadeG);
+        g_hgt = mix(g_hgt, gHs(wp.xz, 0.4, 10.0), uw * 0.85 * fadeG);
       }
       float rest = (1.0 - max(max(max(wForest, wMud), max(wTrail, wDirt)), max(max(wScree, uw), max(wSlab, wShore)))) * green0;
       if (rest > 0.01) sc *= mix(vec3(1.0), grassRatio(wp.xz, wp.y, wet), rest * 0.9 * (1.0 - u_snow));  // all the way to the far ground (same texture there)
@@ -537,6 +561,7 @@ void main(){
   fragNrm = vec4(0.5, 1.0, 0.5, 1.0);
 #else
   vec3 sc, nb; float road;
+  g_dwx = dFdx(w); g_dwy = dFdy(w);   // v1.3.24 (gTex)
   terrainMaterial(vec3(w.x, h, w.y), n, g, 0.0, sc, nb, road);
   fragColor = vec4(sqrt(max(sc, vec3(0.0))), road);
   fragNrm = vec4(nb * 0.5 + 0.5, g_hgt);
@@ -619,6 +644,7 @@ void main(){
   float w0 = u_cache.w > 0.5 ? smoothstep(2.0, 3.0, fd) * (1.0 - smoothstep(10.5, 11.5, fd)) : 0.0;
   float w1 = u_cache.y > 0.5 ? smoothstep(10.5, 11.5, fd) : 0.0;
   float wl = 1.0 - w0 - w1;
+  g_dwx = dFdx(wpP.xz); g_dwy = dFdy(wpP.xz);   // v1.3.24 (gTex): outside the branches
   vec3 sc = vec3(0.0), nb = vec3(0.0); float road = 0.0;
   if (w0 > 0.001) {
     vec2 cu = wpP.xz / u_cache.z, gx = dFdx(v_wpos.xz / u_cache.z), gy = dFdy(v_wpos.xz / u_cache.z);
@@ -703,7 +729,9 @@ void main(){
       float drift = fract(vnoise(v_wpos.xz * 0.35) * 2.7);
       float nearK = 1.0 - smoothstep(18.0, 45.0, fd);
       fcol = mix(flowerPal(drift), flowerPal(fract(hh * 7.13 + drift)), nearK);
-      fcov = fieldK * mix(0.45, step(0.45, hh) * dotK * 0.95, nearK) * (1.0 - smoothstep(0.05, 0.4, road));   // never on the road
+      // v1.3.23: no painted blossom dots up close any more (they sat under the retired flat flower cards; on bare ground
+      // they showed as coloured confetti). Only the faint colour drift from 18 m out, where the 3D flowers blur together
+      fcov = fieldK * 0.35 * (1.0 - nearK) * (1.0 - smoothstep(0.05, 0.4, road));   // never on the road
       sc = mix(sc, fcol, fcov);
     }
   }

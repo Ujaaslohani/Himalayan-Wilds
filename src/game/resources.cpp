@@ -106,7 +106,7 @@ void spawn(uint32_t seed) {
         n.z = z;
         n.y = world::getTerrainHeight(x, z);
         n.rot = r() * TAU;
-        n.scale = type == RES_STONE ? 0.55f + r() * 0.3f : type == RES_WOOD ? 0.85f + r() * 0.3f : 1.35f + r() * 0.2f;   // v1.3.16: pickable flowers 1.2-1.4 m (2-3x the grass, below the jalapeno)
+        n.scale = type == RES_STONE ? 0.55f + r() * 0.3f : type == RES_WOOD ? 0.85f + r() * 0.3f : 1.0f + r() * 0.15f;   // v1.3.17: pickable flowers 0.9-1.05 m (v1.3.16 had 1.2-1.4 m: too tall)
         n.left = info.harvests;
         n.regrowAt = 0;
         g_nodes.push_back(n);
@@ -153,7 +153,7 @@ void spawn(uint32_t seed) {
           n.z = z;
           n.y = world::getTerrainHeight(x, z);
           n.rot = q() * TAU;
-          n.scale = type == RES_STONE ? 0.55f + q() * 0.3f : type == RES_WOOD ? 0.85f + q() * 0.3f : 1.35f + q() * 0.2f;
+          n.scale = type == RES_STONE ? 0.55f + q() * 0.3f : type == RES_WOOD ? 0.85f + q() * 0.3f : 1.0f + q() * 0.15f;
           n.left = RES_INFO[type].harvests;
           n.regrowAt = 0;
           g_nodes.push_back(n);

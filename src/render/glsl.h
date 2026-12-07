@@ -468,6 +468,7 @@ out vec2 v_uv;
 in vec4 a_i0;
 in float a_i1;
 uniform float u_instVar;   // v0.9.98: per-instance variation (0 = off)
+uniform vec4 u_push[4];    // v1.3.22: player trail (xz, radius, strength): undergrowth bends away as you walk through
 #elif defined(INST_FULL)
 in vec4 a_i0;
 in vec4 a_i1;
@@ -633,6 +634,27 @@ v_ao = 1.0;
 #endif
 #endif
   vec4 wp = M * vec4(p, 1.0);
+#if defined(INST_LITE)
+  // v1.3.22: walking through undergrowth bends it. Each plant leans away from the player (decided per plant, so it bends
+  // as a whole instead of shearing); the lean grows with height along an arc (the top swings out and drops), and the
+  // trail of where the player was a moment ago lets plants spring back over about half a second.
+  if (u_instVar > 0.9) {
+    vec2 off = vec2(0.0);
+    for (int i = 0; i < 4; i++) {
+      if (u_push[i].w <= 0.0) continue;
+      vec2 aw = sO.xz - u_push[i].xy;
+      float ad = length(aw), R = u_push[i].z + 0.3 * a_i0.w;
+      if (ad < R) { float k = 1.0 - ad / R; off += aw / max(ad, 0.08) * k * k * (3.0 - 2.0 * k) * u_push[i].w; }
+    }
+    float L = length(off);
+    if (L > 0.001) {
+      float hgt = max(wp.y - sO.y, 0.0);
+      float sw = min(L, 1.0) * min(0.55 * pow(hgt, 1.3), 0.62 * hgt);   // sideways swing of this vertex
+      wp.xz += off / L * sw;
+      wp.y -= hgt - sqrt(max(hgt * hgt - sw * sw, 0.0));                  // keeps the stem length: the top drops
+    }
+  }
+#endif
   v_wpos = wp.xyz;
 #ifdef VELOCITY
   v_vc = (u_vpNoJit * wp).xyw;

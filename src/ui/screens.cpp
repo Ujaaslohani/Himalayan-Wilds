@@ -2072,7 +2072,7 @@ void drawVictory(float W, float H) {
 std::string g_passGpu, g_passCpu;
 void drawStats(float W) {
   char b[256];
-  std::snprintf(b, sizeof b, "v" HW_VERSION "  |  %.0f fps  %.1f ms  |  CPU %.1f ms  GPU %.1f ms  |  scale %.0f%%  detail %.0f%%  |  %d draws  %dk tris  |  RAM %.0f MB  %s %.0f MB", g_fs.fps, g_fs.ms, g_fs.cpuMs, g_fs.gpuMs, g_fs.renderScale * 100, forest::detailLevel() * 100, g_fs.drawCalls, g_fs.tris / 1000, g_fs.ramMB, g_fs.vramExact == 1 ? "VRAM" : g_fs.vramExact == 2 ? "VRAM (all apps)" : "VRAM (est.)", g_fs.gpuMB);
+  std::snprintf(b, sizeof b, "v" HW_VERSION "  |  %.0f fps  %.1f ms  |  CPU %.1f ms  GPU %.1f ms  |  scale %.0f%%  detail %.0f%%  budget %d  |  %d draws  %dk tris  |  RAM %.0f MB  %s %.0f MB", g_fs.fps, g_fs.ms, g_fs.cpuMs, g_fs.gpuMs, g_fs.renderScale * 100, forest::detailLevel() * 100, (g_budgetShadowCap < (1 << 30) ? 1 : 0) + (g_budgetLeafThin > 0.3f ? 1 : 0) + (g_budgetLeafThin > 0.5f ? 1 : 0), g_fs.drawCalls, g_fs.tris / 1000, g_fs.ramMB, g_fs.vramExact == 1 ? "VRAM" : g_fs.vramExact == 2 ? "VRAM (all apps)" : "VRAM (est.)", g_fs.gpuMB);
   char r[200];
   { const Vec3& P = E.player.pos; std::snprintf(r, sizeof r, "X %.1f  Y %.1f  Z %.1f   |   %s", P.x, P.y, P.z, (const char*)glGetString(GL_RENDERER)); }
   float w = textWidth(b, 11, SANS) + 16;

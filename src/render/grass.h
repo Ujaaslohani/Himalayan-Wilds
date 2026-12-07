@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+#include <array>
 namespace grass {
 void init();
 void draw();
@@ -10,5 +12,7 @@ int bladeCount();
 // strength (spring full, summer thin, none in autumn/winter) — the terrain shader paints the far view of the fields
 const float* flowerFields();
 float bloom();
+// v1.3.24: stone paths the player laid (x, z, rotation, half size): no grass grows on them
+void setClearRects(const std::vector<std::array<float, 4>>& rects);
 void shutdown();
 }

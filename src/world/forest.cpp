@@ -313,7 +313,7 @@ const std::vector<Item>& getCell(CellCache& C, int layer, int cx, int cz) {
       if (layer == L_UNDER) {   // v1.3.16: small plants 35% bigger (herbs, clumps, ferns, nettles, moss, lupins)
         const std::string& f = L.files[fi].first;
         if (f.rfind("Leafy Herb", 0) == 0 || f.rfind("Leafy Clump", 0) == 0 || f.rfind("Fern", 0) == 0 || f.rfind("Lupin", 0) == 0 ||
-            f.rfind("mtree:fern", 0) == 0 || f.rfind("mtree:nettle", 0) == 0 || f.rfind("mtree:moss", 0) == 0) scl *= 1.35f;
+            f.rfind("mtree:fern", 0) == 0 || f.rfind("mtree:moss", 0) == 0) scl *= 1.35f;   // v1.3.17: wild nettle back to its own size
       }
       if (layer == L_UNDER) {
         // in the woods, bushes and big plants grow into a 1.5-3 m shrub layer (the gap between grass and canopy)
@@ -650,7 +650,9 @@ float impostorNearS(float ds) {
   if (force > 0) return force;
   // trees stay real geometry (the light mid version, ~2-3k triangles) out to ~40-45 m; pictures only take over
   // once a tree is small on screen, where the difference no longer reads. (Was ~24 m: a 250 px tall tree swapped.)
-  return clampf(35 * g_settings.drawDist(), 70.6f, 120) * (0.85f + 0.15f * ds) * 0.62f;   // v0.9.79: ~44 m (was ~55)  // ~55 m (0.9.59: was ~60, ~15% fewer 3D trees)
+  // v1.3.20: x the GPU budget factor: on a busy GPU the 3D mid trees (forest.treeLod, 10 ms on a battery P600 in a dense
+  // wood) hand over to pictures sooner, ~44 m -> ~29 m, the way console games pull their LOD in under load
+  return clampf(35 * g_settings.drawDist(), 70.6f, 120) * (0.85f + 0.15f * ds) * 0.62f * g_budgetImpK;   // v0.9.79: ~44 m (was ~55)  // ~55 m (0.9.59: was ~60, ~15% fewer 3D trees)
 }
 float midNear() { return midNearS(effScale()); }
 float impostorNear() { return impostorNearS(effScale()); }
@@ -672,6 +674,9 @@ LodCfg lodFor(int layer) { return lodForS(layer, effScale()); }
 // v1.3.16: types without a far picture (the 40 atlas rows go to trees first; since v1.3.6 the photo trees and shrubs took
 // the rows the jalapeno, flowers and herbs had in v1.3.4) are drawn in 3D out to where the pictures would start, at
 // least. Before, they ended at the undergrowth radius setting: with a small radius they vanished a few metres away.
+// v1.3.18: a pictureless undergrowth type with a low-poly version uses it from the mid distance out (LOD tier), instead
+// of the full plant out to noImpRadius
+inline bool midTier(int layer, bool hasLod, int imp) { static const bool off = std::getenv("HW_NOMIDTIER") != nullptr; return layer == L_UNDER && hasLod && imp < 0 && !off; }
 float noImpRadius(int layer, const LodCfg& lc) {
   float R = LAYERS[layer].radius();
   return layer == L_UNDER ? std::max(R, lc.imp + impBand(layer)) : R;
@@ -777,6 +782,9 @@ void compute(BuildJob& J) {
                 continue;
               }
             } else if (d > nearD + impBand(layer.id) + M) continue;
+          } else if (impLayer && midTier(layer.id, slot->hasLod, slot->imp)) {
+            if (d > midD - 20.0f) J.mid[si].push_back(inst);
+            if (d > midD + MID_BAND + 20.0f) continue;
           }
           // tiny rocks far off cover a few shadow-map texels at most: skip them as casters
           // rocks set into a hillside (outcrops, bedded on slopes) are part of the hill: no shadow of their own, it
@@ -1049,7 +1057,8 @@ void cullVisible() {
   for (auto& s : g_slots) {
     LodCfg lc = lodFor(s->layer);
     bool useImp = g_impReady && s->imp >= 0;
-    float nearMax = !useImp ? 1e9f : s->hasLod ? lc.mid + MID_BAND : lc.imp + impBand(s->layer);
+    const bool tier = g_impReady && midTier(s->layer, s->hasLod, s->imp);
+    float nearMax = tier ? lc.mid + MID_BAND : !useImp ? 1e9f : s->hasLod ? lc.mid + MID_BAND : lc.imp + impBand(s->layer);
     g_noHiz = s->layer == L_UNDER || s->layer == L_GRASS;   // small ground plants (L_GRASS) may stay hidden behind grass: they are hidden in reality too
     if (gatherVisible(s->items, s->ranges, s->visible, s->gen, s->sigN, 0, nearMax)) uploadShared(s->parts, &PartSlot::batch, s->visible);
     { static const bool dbg = std::getenv("HW_SLOTDBG") != nullptr; if (dbg && s->file == "mtree:alder-03" && (render::frameNo % 50) == 0) std::printf("vis %s: items %zu ranges %zu visible %zu batch %d nearMax %.1f mid %.1f imp %.1f\n", s->file.c_str(), s->items.size(), s->ranges.size(), s->visible.size(), s->parts.empty() ? -1 : s->parts[0].batch.count, nearMax, lc.mid, lc.imp); }
@@ -1060,6 +1069,9 @@ void cullVisible() {
         if (gatherVisible(s->midItems, s->midRanges, s->midVisible, s->gen, s->sigM, lc.mid, lc.imp + impBand(s->layer))) uploadShared(s->parts, &PartSlot::lodBatch, s->midVisible);
         g_instances += (int)s->midVisible.size();
       }
+    } else if (tier) {
+      if (gatherVisible(s->midItems, s->midRanges, s->midVisible, s->gen, s->sigM, lc.mid, noImpRadius(s->layer, lc))) uploadShared(s->parts, &PartSlot::lodBatch, s->midVisible);
+      g_instances += (int)s->midVisible.size();
     }
   }
   if (g_impQuad.vao)
@@ -2597,6 +2609,18 @@ static void drawBatch(const InstBatch& b) {
   }
   b.draw();
 }
+// v1.3.22: the player's trail for bending undergrowth: now, and where they were 0.15 / 0.3 / 0.45 s ago (weaker), so a
+// plant you pass springs back over about half a second instead of snapping upright
+static float g_push[16] = {};
+void updatePlantPush(float x, float z, float dt, bool active) {
+  { static const char* pa = std::getenv("HW_PUSHAT"); if (pa) { std::sscanf(pa, "%f,%f", &x, &z); active = true; } }   // test hook: push from a fixed point
+  static float hist[3][2] = {{x, z}, {x, z}, {x, z}};
+  static float acc = 0;
+  acc += dt;
+  if (acc >= 0.15f) { acc = 0; hist[2][0] = hist[1][0]; hist[2][1] = hist[1][1]; hist[1][0] = hist[0][0]; hist[1][1] = hist[0][1]; hist[0][0] = x; hist[0][1] = z; }
+  const float px[4] = {x, hist[0][0], hist[1][0], hist[2][0]}, pz[4] = {z, hist[0][1], hist[1][1], hist[2][1]};
+  for (int i = 0; i < 4; i++) { g_push[i * 4] = px[i]; g_push[i * 4 + 1] = pz[i]; g_push[i * 4 + 2] = 0.75f; g_push[i * 4 + 3] = active ? 1.0f - 0.27f * i : 0.0f; }
+}
 static float g_instVar = 0;   // v0.9.98: per-instance shape/colour variation strength (undergrowth 1, rocks 0.6, trees 0)
 static void drawPart(PartSlot& p, InstBatch& b, int extra, float f0, float f1, float i0, float i1, bool packed) {
   if (b.count <= 0) return;
@@ -2605,12 +2629,13 @@ static void drawPart(PartSlot& p, InstBatch& b, int extra, float f0, float f1, f
   else s = &render::objectFor(p.mat, IM_LITE, extra);
   s->set1f("u_packed", packed ? 1.0f : 0.0f);
   s->set1f("u_instVar", g_instVar);
+  if (g_instVar > 0.9f) glUniform4fv(s->loc("u_push"), 4, g_push);   // v1.3.22: undergrowth bends around the player
   if (render::dbgMode == 2) { if (f1 > 0) f0 = f1 = (f0 + f1) * 0.5f, f1 += 0.01f; if (i1 > 0) i0 = i1 = (i0 + i1) * 0.5f, i1 += 0.01f; }
   s->set1i("u_tier", &b == &p.lodBatch ? 1 : 0);
   float bk = g_bandK * (1.0f - 0.4f * g_denseMove);   // dense and moving: shorter overlap where both versions draw
   s->set2f("u_fade", f0, f0 + (f1 - f0) * bk);
   s->set2f("u_fadeIn", i0, i0 + (i1 - i0) * bk);
-  s->set1f("u_cardBias", 0.35f * g_denseMove);
+  s->set1f("u_cardBias", 0.35f * g_denseMove + g_budgetLeafThin);   // v1.3.18: + the GPU budget's leaf thinning
   drawBatch(b);
   s->set2f("u_fade", 0, 0);
   s->set2f("u_fadeIn", 0, 0);
@@ -2828,7 +2853,8 @@ void drawOpaque() {
       float R = noImpRadius(s->layer, lc);
       int li = s->layer < 4 ? s->layer : 3;
       int pi = profOpen ? profOpen(LAYER_PROF[0][li]) : -1;
-      if (!useImp) drawPart(p, p.batch, 0, R * 0.84f, R, 0, 0, packed);
+      if (!useImp && midTier(s->layer, s->hasLod, s->imp)) { drawPart(p, p.batch, 0, lc.mid, lc.mid + MID_BAND, 0, 0, packed); drawPart(p, p.lodBatch, 0, R * 0.84f, R, lc.mid, lc.mid + MID_BAND, packed); }
+      else if (!useImp) drawPart(p, p.batch, 0, R * 0.84f, R, 0, 0, packed);
       else if (s->hasLod) drawPart(p, p.batch, 0, lc.mid, lc.mid + MID_BAND, 0, 0, packed);
       else drawPart(p, p.batch, 0, lc.imp, lc.imp + impBand(s->layer), 0, 0, packed);
       if (profClose) profClose(pi);
@@ -2853,7 +2879,8 @@ void drawOpaque() {
         float R = noImpRadius(s->layer, lc);
         int li = s->layer < 4 ? s->layer : 3;
         int pi = profOpen ? profOpen(LAYER_PROF[0][li]) : -1;
-        if (!useImp) drawPart(p, p.batch, OF_DEFERRED, R * 0.84f, R, 0, 0, packed);
+        if (!useImp && midTier(s->layer, s->hasLod, s->imp)) { drawPart(p, p.batch, OF_DEFERRED, lc.mid, lc.mid + MID_BAND, 0, 0, packed); drawPart(p, p.lodBatch, OF_DEFERRED, R * 0.84f, R, lc.mid, lc.mid + MID_BAND, packed); }
+      else if (!useImp) drawPart(p, p.batch, OF_DEFERRED, R * 0.84f, R, 0, 0, packed);
         else if (s->hasLod) drawPart(p, p.batch, OF_DEFERRED, lc.mid, lc.mid + MID_BAND, 0, 0, packed);
         else drawPart(p, p.batch, OF_DEFERRED, lc.imp, lc.imp + impBand(s->layer), 0, 0, packed);
         if (profClose) profClose(pi);
@@ -2881,7 +2908,8 @@ void drawOpaque() {
     for (auto& p : s->parts) {
       if (!p.mat.cutout || p.proc) continue;
       float R = noImpRadius(s->layer, lc);
-      if (!useImp) drawPart(p, p.batch, OF_DEPTH, R * 0.84f, R, 0, 0, packed);
+      if (!useImp && midTier(s->layer, s->hasLod, s->imp)) { drawPart(p, p.batch, OF_DEPTH, lc.mid, lc.mid + MID_BAND, 0, 0, packed); drawPart(p, p.lodBatch, OF_DEPTH, R * 0.84f, R, lc.mid, lc.mid + MID_BAND, packed); }
+      else if (!useImp) drawPart(p, p.batch, OF_DEPTH, R * 0.84f, R, 0, 0, packed);
       else if (s->hasLod) drawPart(p, p.batch, OF_DEPTH, lc.mid, lc.mid + MID_BAND, 0, 0, packed);
       else drawPart(p, p.batch, OF_DEPTH, lc.imp, lc.imp + impBand(s->layer), 0, 0, packed);
     }
@@ -2903,7 +2931,8 @@ void drawOpaque() {
       float R = noImpRadius(s->layer, lc);
       int li = s->layer < 4 ? s->layer : 3;
       int pi = profOpen ? profOpen(LAYER_PROF[0][li]) : -1;
-      if (!useImp) drawPart(p, p.batch, 0, R * 0.84f, R, 0, 0, packed);
+      if (!useImp && midTier(s->layer, s->hasLod, s->imp)) { drawPart(p, p.batch, 0, lc.mid, lc.mid + MID_BAND, 0, 0, packed); drawPart(p, p.lodBatch, 0, R * 0.84f, R, lc.mid, lc.mid + MID_BAND, packed); }
+      else if (!useImp) drawPart(p, p.batch, 0, R * 0.84f, R, 0, 0, packed);
       else if (s->hasLod) drawPart(p, p.batch, 0, lc.mid, lc.mid + MID_BAND, 0, 0, packed);
       else drawPart(p, p.batch, 0, lc.imp, lc.imp + impBand(s->layer), 0, 0, packed);
       if (profClose) profClose(pi);

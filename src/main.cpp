@@ -58,6 +58,21 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #else
 #include <fstream>
 #endif
+#include <fstream>
+// v1.3.21: running on battery? (Windows: GetSystemPowerStatus; Linux: /sys power supplies). Checked every few seconds.
+static bool onBattery() {
+#ifdef _WIN32
+  SYSTEM_POWER_STATUS ps;
+  return GetSystemPowerStatus(&ps) && ps.ACLineStatus == 0;
+#else
+  for (const char* p : {"/sys/class/power_supply/AC/online", "/sys/class/power_supply/AC0/online", "/sys/class/power_supply/ADP1/online", "/sys/class/power_supply/ACAD/online"}) {
+    std::ifstream f(p);
+    int v = 1;
+    if (f >> v) return v == 0;
+  }
+  return false;
+#endif
+}
 
 namespace platform { void (*loadPump)() = nullptr; }
 float baseScale();
@@ -446,7 +461,7 @@ void drawShadows() {
   if (sky::shadowStaticDirty()) {
     sky::onStaticRebuild();
     render::uploadFrame();
-    render::beginShadowPass(sky::shadowMatrix(), g_settings.shadowSize, 1);
+    render::beginShadowPass(sky::shadowMatrix(), effShadowSize(), 1);
     PROF(forest::drawShadow());
     PROF(props::drawShadow());
     PROF(buildings::drawShadow());
@@ -459,7 +474,7 @@ void drawShadows() {
   int sdx = 0, sdy = 0; float sdz = 0;
   if (!staticRebuilt && sky::shadowScroll(sdx, sdy, sdz)) {
     // walked a little: shift the cached static shadow and draw only the strips that scrolled in
-    const int S = g_settings.shadowSize;
+    const int S = effShadowSize();
     render::scrollStaticShadow(sdx, sdy, sdz);
     render::uploadFrame();
     render::beginShadowPass(sky::shadowMatrix(), S, 3);
@@ -488,7 +503,7 @@ void drawShadows() {
   (void)staticWas;
   if (same && (render::frameNo & 1)) return;
   lastDyn = sm; haveDyn = true;
-  render::beginShadowPass(sm, g_settings.shadowSize, 2);
+  render::beginShadowPass(sm, effShadowSize(), 2);
   PROF(village::drawShadow());
   PROF(npcs::drawShadow());
   PROF(wildlife::drawShadow());
@@ -1350,6 +1365,21 @@ int main(int argc, char** argv) {
       for (int pi = 0; pi < 2; pi++)   // v1.3.11: player's white-plant screenshots (autumn 7/7, snowy), standing and stepped back
         g.push_back({0, pi ? "uplants_back" : "uplants", [=] { g_settings.adaptiveDetail = false; forest::markDirty(); restoreSeason(2, 7, 11.9f); forest::seasonJumped(); E.time = 11.9f; E.cutscene.dur = 0; look(98.6f, pi ? 30.4f : 32.0f, 3.14159f, -0.3f)(); player::syncFeet(); }});
       g.push_back({0, "uplantq", [=] { for (int L = 0; L < 4; L++) forest::forEachItem(L, [&](float x, float y, float z, float sc, const std::string& f) { if (std::hypot(x - 97.0f, z - 34.5f) < 4.0f) std::printf("near plant L%d %s at %.1f %.1f s %.2f\n", L, f.c_str(), x, z, sc); }); restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; look(97.3f, 32.9f, 0.0f, -0.3f)(); player::syncFeet(); }});
+      // v1.3.19: the doko basket on the walker of the villager lineup (k == 4 at -10.35, 8), from two sides
+      g.push_back({0, "doko", [=] { restoreSeason(1, 2, 9); E.time = 10.0f; E.cutscene.dur = 0; village::debugGroup(-12.0f, 8.0f, 6);
+        float tx = -10.35f, tz = 8.0f, cx = -9.2f, cz = 9.2f; look(cx, cz, std::atan2(-(tx - cx), -(tz - cz)), -0.12f)(); }});
+      g.push_back({0, "doko2", [=] { village::debugGroup(-12.0f, 8.0f, 6);
+        float tx = -10.35f, tz = 8.0f, cx = -11.3f, cz = 6.8f; look(cx, cz, std::atan2(-(tx - cx), -(tz - cz)), -0.12f)(); }});
+      // v1.3.22: walking into the jalapeno patch: from 2.5 m (upright) and standing in it at 0.35 m (bent away)
+      g.push_back({0, "bend0", [=] { restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; look(98.5f, 33.9f - 2.5f, 3.14159265f, -0.35f)(); player::syncFeet(); }});
+      g.push_back({0, "bend1", [=] { look(98.5f, 33.9f - 0.35f, 3.14159265f, -0.75f)(); player::syncFeet(); }});
+      g.push_back({0, "bendside", [=] { float cx = 98.5f - 2.6f, cz = 33.9f; look(cx, cz, std::atan2(-(98.5f - cx), -(33.9f - cz)), -0.12f)(); player::syncFeet(); }});
+      g.push_back({0, "fieldspot", [=] { restoreSeason(1, 5, 12.0f); forest::seasonJumped(); E.time = 12.0f; E.cutscene.dur = 0; look(99.0f, -93.0f, 0.0f, -0.35f)(); player::syncFeet(); }});   // v1.3.23: player's flower-field screenshot
+      // v1.3.24: road edge + three laid stone paths on grass + the close-up ground (anti-tiling), looking down
+      g.push_back({0, "groundtile", [=] { restoreSeason(2, 3, 12.0f); forest::seasonJumped(); E.time = 12.0f; E.cutscene.dur = 0;
+        for (int k = 0; k < 3; k++) { Structure st; st.uid = 90000 + k; st.kind = SK_PATH; st.x = -9.0f + k * 2.0f; st.z = 15.0f; st.y = world::getTerrainHeight(st.x, st.z); st.rot = 0.3f; A.structures.push_back(st); }
+        app::refreshWorld(); look(-7.0f, 8.5f, 3.14159265f, -0.5f)(); player::syncFeet(); }});
+      g.push_back({0, "trailtile", [=] { restoreSeason(2, 3, 12.0f); forest::seasonJumped(); E.time = 12.0f; E.cutscene.dur = 0; E.time = 11.0f; look(48.2f, 19.6f, 2.6f, -0.8f)(); player::syncFeet(); }});
       for (int wi = 0; wi < 15; wi++)   // v1.3.15: walk back from the player's jalapeno (98.5, 33.9) in 0.5 m steps
         g.push_back({0, "uwalk" + std::to_string(wi), [=] { if (wi == 0) { if (const char* ur = std::getenv("HW_UNDERR")) { g_settings.undergrowthRadius = (float)std::atof(ur); forest::markDirty(); } restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; }
           float d = 1.0f + 0.5f * wi; look(98.5f, 33.9f - d, 3.14159265f, -0.25f)(); player::syncFeet(); forest::dbgSlot("Jalapeno.glb", 98.5f, 33.9f); }});
@@ -1550,6 +1580,7 @@ int main(int argc, char** argv) {
     // pause menu freezes the world: game time, animals, villagers, wind
     float simDt = ((A.menuOpen || E.photo) && E.playing && !test) ? 0.0f : dt;
     PROF(player::update(simDt));
+    forest::updatePlantPush(E.player.pos.x, E.player.pos.z, (float)simDt, E.playing);   // v1.3.22
     PROF(app::update(simDt));
     updateWind(simDt);
     updateSeason(E.time);
@@ -2122,7 +2153,9 @@ void main(){
       // v1.3.6: ...but only for an idle card. A card that is busy most of the frame and still slow is held back by heat
       // or its power limit: that is real load, and dividing it away kept detail at 100% at 18 fps on a laptop Quadro
       bool gpuBusy = fs.ms > 0 && fs.gpuMs > fs.ms * 0.7f;
-      float gpuEff = gpuBusy ? fs.gpuMs : fs.gpuMs / (float)g_clockK;
+      // v1.3.21: the raw GPU time always decides (like console dynamic resolution). Dividing by a clock ratio measured
+      // against the session's best frame hid a battery slowdown (best recorded on AC boost -> ratio ~2 on battery)
+      float gpuEff = fs.gpuMs; (void)gpuBusy;
       static double playT = 0; playT = E.playing ? playT + statT : 0;
       { float bms = 1000.0f / std::max(30.0f, g_settings.fpsLimit > 0 ? std::min((float)g_settings.fpsLimit, (float)platform::refreshRate()) : (float)platform::refreshRate());
         if (g_settings.eco) bms *= 0.5f;
@@ -2186,6 +2219,38 @@ void main(){
         float& ds = g_settings.detailScale;
         if (false && dSlow >= 3.0f && ds > 0.75f) { ds = std::max(0.75f, ds - 0.05f); dSlow = 0; forest::markDirty(); }   // v1.3.10: fixed  // slower, shallower: no detail churn
         else if (dFast >= 4.0f && ds < 1.0f) { ds = std::min(1.0f, ds + 0.05f); dFast = 0; forest::markDirty(); }
+      }
+      // v1.3.18: GPU time budget (RDR2-style). Resolution gives way first; once it is at its floor and the GPU still misses
+      // the frame, step down what costs most for least visible loss: shadow map size, then leaf-card density in tree
+      // crowns. Never the grass distance or the plant rings. Runtime only (not saved); steps back up when there is room.
+      if ((g_settings.adaptiveQuality || g_settings.adaptiveDetail) && !test && E.playing && fs.gpuMs > 0) {
+        static float bOver = 0, bUnder = 0;
+        static int bLevel = 0;
+        float budget = 1000.0f / (g_settings.fpsLimit > 0 ? std::min(g_settings.fpsLimit, platform::refreshRate()) : platform::refreshRate());
+        if (g_settings.eco) budget *= 0.5f;
+        float floorS = std::min(baseScale(), std::max(0.4f, 480.0f / std::max(1, platform::height())));
+        bool atFloor = !g_settings.adaptiveQuality || renderScale <= floorS + 0.01f;
+        // v1.3.21: on battery the game starts at level 2 straight away (no 15 s settle + 2 s wait at the full-quality cost);
+        // checked every ~5 s so plugging in / unplugging takes effect quickly
+        static float batT = 99; static bool bat = false;
+        batT += (float)statT;
+        if (batT > 5.0f) { batT = 0; bool nb = onBattery(); if (nb && !bat) std::printf("power: on battery: GPU budget starts at level 2\n"); bat = nb; }
+        const int minLevel = bat ? 2 : 0;
+        if ((settled || bat) && atFloor && gpuEff > budget * 0.9f) bOver += (float)statT, bUnder = 0;
+        else if (gpuEff < budget * 0.65f) bUnder += (float)statT, bOver = 0;
+        else bOver = bUnder = 0;
+        if (bLevel < minLevel) bLevel = minLevel;
+        if (bOver >= 2.0f && bLevel < 3) { bLevel++; bOver = 0; }
+        else if (bUnder >= 6.0f && bLevel > minLevel) { bLevel--; bUnder = 0; }
+        // v1.3.21: shadow steps are relative to the player's own setting (a fixed 1024 cap did nothing at shadow_size 1024)
+        const int shS = g_settings.shadowSize;
+        g_budgetShadowCap = bLevel >= 3 ? std::max(512, shS / 2) : bLevel >= 1 ? std::max(512, shS * 3 / 4 / 128 * 128) : (1 << 30);
+        // v1.3.21: level 2+: the dense 26-blade grass hands over to the 12-blade clumps at 5 m instead of 8 m (same grass
+        // distance and coverage, ~7x cheaper per square metre in that 5-8 m band)
+        g_budgetGrassNear = bLevel >= 2 ? 5.0f : 8.0f;
+        g_budgetLeafThin = bLevel >= 3 ? 0.6f : bLevel >= 2 ? 0.35f : 0.0f;
+        float impK = bLevel >= 3 ? 0.65f : bLevel >= 2 ? 0.8f : 1.0f;   // v1.3.20: trees turn to pictures sooner (never grass/plants)
+        if (impK != g_budgetImpK) { g_budgetImpK = impK; forest::markDirty(); }
       }
       if (g_settings.adaptiveQuality && !test && E.playing) {
         float budget = 1000.0f / (g_settings.fpsLimit > 0 ? g_settings.fpsLimit : 60);

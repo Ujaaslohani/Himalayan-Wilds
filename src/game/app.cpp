@@ -6,6 +6,8 @@
 #include <atomic>
 #include <thread>
 #include "app.h"
+#include "../render/grass.h"
+#include <array>
 #include "events.h"
 #include "../core/crashlog.h"
 #include "tutorial.h"
@@ -159,6 +161,9 @@ void blockersChanged() {
   }
   list.push_back({0, 9, 3});
   forest::setBlockers(list);
+  std::vector<std::array<float, 4>> paths;   // v1.3.24: no grass on the stone paths the player laid (2 m squares)
+  for (auto& st : A.structures) if (st.kind == SK_PATH) paths.push_back({st.x, st.z, st.rot, 1.0f});
+  grass::setClearRects(paths);
 }
 
 int g_lastStage = 0;
@@ -597,6 +602,7 @@ void cycleLook(int slot) {
 }  // namespace actions
 
 namespace app {
+void refreshWorld() { worldChanged(); }   // v1.3.24: test hook (structures added from a shot)
 
 bool has(const Cost& c) {
   for (auto& e : c) if (invCount(e.first) < e.second) return false;

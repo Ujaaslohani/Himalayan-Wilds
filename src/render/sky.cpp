@@ -810,12 +810,12 @@ void update(float dt) {
   // cached tree/rock/building depth is shifted by an exact number of texels (plus a constant depth offset) and only
   // the strip that scrolled into view is drawn again. A full rebuild (with the short cross-fade) only happens when
   // the light turns ~1 degree, the world changes, or the player jumps far.
-  float texel = (SHADOW_HALF * 2) / (float)g_settings.shadowSize;
+  float texel = (SHADOW_HALF * 2) / (float)effShadowSize();
   float step = texel * std::max(1.0f, std::round(1.0f / texel));  // re-centre every ~1 m: scrolling is cheap
   static Vec3 s_light{0, 1, 0};
   static Vec3 s_ls{1e9f, 0, 0};  // snapped light-space centre the cache was built / scrolled for
   static int s_size = 0;
-  bool turned = g_lightDir.dot(s_light) < 0.99756f   /* 4 degrees: shadows hold still ~7 s by day, then glide */ || s_size != g_settings.shadowSize;  // re-render every ~1 degree of sun travel
+  bool turned = g_lightDir.dot(s_light) < 0.99756f   /* 4 degrees: shadows hold still ~7 s by day, then glide */ || s_size != effShadowSize();  // re-render every ~1 degree of sun travel
   Vec3 L = turned || g_staticDirty ? g_lightDir : s_light;
   Vec3 up = std::fabs(L.y) > 0.99f ? Vec3(0, 0, 1) : Vec3(0, 1, 0);
   Mat4 R = Mat4::translate({0, 0, 1}) * Mat4::lookAt(L, {0, 0, 0}, up);  // pure rotation: world -> light axes
@@ -824,13 +824,13 @@ void update(float dt) {
   bool moved = ls.distanceSq(s_ls) > 1e-6f;
   if (moved || turned || g_staticDirty) {
     int dx = (int)std::lround((ls.x - s_ls.x) / texel), dy = (int)std::lround((ls.y - s_ls.y) / texel);
-    if (!turned && !g_staticDirty && std::abs(dx) < g_settings.shadowSize / 3 && std::abs(dy) < g_settings.shadowSize / 3) {
+    if (!turned && !g_staticDirty && std::abs(dx) < effShadowSize() / 3 && std::abs(dy) < effShadowSize() / 3) {
       g_scrollDx += dx; g_scrollDy += dy; g_scrollDz += (ls.z - s_ls.z) / 319.0f;  // ortho depth: (dist - 1) / 319
       g_scroll = true;
     } else {
       g_staticDirty = true;
       s_light = g_lightDir;
-      s_size = g_settings.shadowSize;
+      s_size = effShadowSize();
       L = s_light;
       up = std::fabs(L.y) > 0.99f ? Vec3(0, 0, 1) : Vec3(0, 1, 0);
       R = Mat4::translate({0, 0, 1}) * Mat4::lookAt(L, {0, 0, 0}, up);
@@ -895,7 +895,7 @@ void update(float dt) {
   } else F.lantern[0] = F.lantern[1] = F.lantern[2] = F.lantern[3] = 0;
   F.season[0] = season.snow; F.season[1] = season.autumn; F.season[2] = season.bare; F.season[3] = season.spring;
   F.season2[0] = season.dry; F.season2[1] = season.ice; F.season2[2] = wind.t; F.season2[3] = wind.strength;
-  F.wind[0] = wind.dirX; F.wind[1] = wind.dirZ; F.wind[2] = 1.0f / (float)g_settings.shadowSize; F.wind[3] = SHADOW_HALF;
+  F.wind[0] = wind.dirX; F.wind[1] = wind.dirZ; F.wind[2] = 1.0f / (float)effShadowSize(); F.wind[3] = SHADOW_HALF;
   setv(F.misc, g_zen, g_cover);
 }
 

@@ -52,6 +52,12 @@ struct Settings {
 };
 
 extern Settings g_settings;
+// v1.3.18: GPU time budget (main.cpp): runtime-only limits, never written to config.ini
+inline int g_budgetShadowCap = 1 << 30;   // shadow map size cap while the GPU is over budget
+inline float g_budgetLeafThin = 0.0f;    // extra leaf-card thinning (0 none .. 0.6) while over budget
+inline float g_budgetGrassNear = 8.0f;   // v1.3.21: where the dense near grass hands over to the mid clumps (8 m, 5 m on budget)
+inline float g_budgetImpK = 1.0f;        // v1.3.20: tree picture distance factor (1 .. 0.65) while over budget
+inline int effShadowSize() { return g_settings.shadowSize < g_budgetShadowCap ? g_settings.shadowSize : g_budgetShadowCap; }
 
 // HUD pieces the player can hide one by one (Options > HUD)
 enum HudItem { HUD_CLOCK, HUD_RENOWN, HUD_ARROWS, HUD_RESOURCES, HUD_OBJECTIVE, HUD_BUTTONS, HUD_COMPASS, HUD_MINIMAP,
