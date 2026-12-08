@@ -179,6 +179,7 @@ void main(){
       col += vec3(0.85, 0.9, 1.0) * tail * (1.0 - pr) * 1.6 * (1.0 - u_daylight);
     }
   }
+  col += lampHaze(u_camPos + d * 36.0);   // v1.3.27: the lamp glow continues against the sky
   fragColor = vec4(col, 1.0);
 }
 )";

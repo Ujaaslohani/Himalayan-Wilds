@@ -38,6 +38,10 @@ layout(location=0) in vec2 a_pos;
 layout(location=1) in vec4 a_m;    // v1.3.12: 3D clump mesh: local position (height 1) + across-blade -1..1
 layout(location=2) in vec4 a_mn;   //          blade normal + per-blade random
 uniform float u_mesh;
+uniform float u_wildSel;   // v1.3.27: 0 no wild selection, 1 normal clumps only, 2 wild clumps only
+uniform float u_wildOn;    // v1.3.27: this ring takes part in the wild-grass meadows
+uniform float u_selVS;
+uniform float u_wildForce;   // test hook: 1 = every grass clump in this pass counts as wild     // v1.3.27: 1 = the vertex shader does the wild/normal split (no GPU culling pass)
 uniform float u_meshSpread;       // v1.3.17: clump footprint multiplier (mid ring: wider tufts close the gaps of its sparser grid)              // 1: this ring draws real 3D blade clumps (tools/make_grass_clump.py)
 layout(location=6) in vec4 a_b0;
 layout(location=7) in vec4 a_b1;
@@ -81,6 +85,14 @@ void main(){
   if (rkm > 0.2 && fract(h.x * 41.3 + h.w * 7.1) < smoothstep(0.2, 0.6, rkm) * 0.85) { kill(); return; }
   grow *= 1.0 - 0.4 * smoothstep(0.2, 0.7, rkm);
   if (grow < 0.02) { kill(); return; }
+  // v1.3.27: wild meadows: in open country (away from woods, villages and snow), large patches grow tall wild grass of
+  // long thin arching blades instead of the short tufts; each clump is one or the other, mixed at the patch edges
+  float wildW = 0.0;
+  if (u_wildOn > 0.5) wildW = smoothstep(0.84, 0.95, textureLod(u_detailMap, envUV(p), 0.0).r) * smoothstep(0.40, 0.62, vnoise(p * 0.016)) * (1.0 - u_snow);
+  if (u_wildForce > 0.5 && u_wildOn > 0.5) wildW = 1.0;
+  bool isWild = fract(h.x * 13.7 + h.w * 3.1) < wildW;
+  if (u_selVS > 0.5 && u_wildSel > 0.5 && ((u_wildSel > 1.5) != isWild)) { kill(); return; }
+  float wildA = u_wildSel > 1.5 ? 1.0 : u_wildSel < 0.5 ? wildW : 0.0;
   // v1.3.24: no grass on roads and trails (the same baked road mask the ground is painted with, so the grass edge
   // follows the painted road; a per-clump threshold gives a ragged natural verge) or on stone paths the player laid
   {
@@ -100,6 +112,7 @@ void main(){
   float H = mix(0.32, 0.72, fract(h.x * 7.13 + h.y * 3.7)) * u_blade.y * grow;
   if (fade > 15.0) H *= 0.72 + 0.28 * (1.0 - smoothstep(u_ring.z - fade, u_ring.z, d));  // only the wide outer edge of the 3D grass: blades also settle lower, so the thinning tufts melt into the ground
   H *= emerge;
+  H *= 1.0 + 0.85 * wildA;   // v1.3.27: wild grass stands about knee-to-waist high
   float W = u_blade.x * mix(0.8, 1.25, h.z) * (0.4 + 0.6 * grow) * mix(0.5, 1.0, emerge);
   // textured grass (Foliage001 atlas): the nearest ring draws single real blades, the outer rings draw whole
   // clump cards that turn to face the camera, so one far instance reads as a tuft instead of a sliver
@@ -140,6 +153,7 @@ void main(){
   wave = max(wave, swell * swell * 0.7);
   gust *= 0.55 + 1.1 * wave;
   float sway = (0.35 + 0.65 * sin(u_windT * 2.3 + p.x * 0.35 + p.y * 0.27 + h.w * 6.0)) * gust;
+  sway *= 1.0 + 0.8 * wildA;   // v1.3.27: tall thin grass gives to the wind more, so the gust waves show across the meadow
   vec2 lean = face * (card ? 0.06 + 0.1 * fract(h.y * 9.1 + qi * 0.3) : 0.15 + 0.25 * fract(h.y * 9.1)) + u_windDir * sway * 0.55;
   // bend away from the player
   vec2 away = p - u_camPos.xz;
@@ -175,7 +189,8 @@ void main(){
   vec4 bk = textureLod(u_bake, g / (u_grid.z - 1.0), 0.0);
   vec3 gc = bk.rgb * bk.rgb;
   vec3 tip = gc * vec3(1.35, 1.3, 0.95) + vec3(0.02, 0.025, 0.0);
-  tip = mix(tip, vec3(0.62, 0.5, 0.22), 0.35 * u_dry);   // v1.1.10: no autumn browning: only tree leaves turn
+  tip = mix(tip, vec3(0.62, 0.5, 0.22), 0.35 * u_dry);
+  tip = mix(tip, tip * vec3(1.22, 1.12, 0.72) + vec3(0.05, 0.04, 0.0), 0.55 * wildA);   // v1.3.27: pale seed-head tips on wild grass   // v1.1.10: no autumn browning: only tree leaves turn
   tip = mix(tip, vec3(0.85, 0.88, 0.92), u_snow * 0.7);
   // v1.1.0: hoar frost on the blade tips in the cold low-sun hours of autumn and early winter
   tip = mix(tip, vec3(0.78, 0.84, 0.9), (1.0 - smoothstep(0.22, 0.55, u_daylight)) * clamp(u_autumn * 0.6 + u_snow * 0.3, 0.0, 0.55) * (1.0 - u_rain) * smoothstep(0.2, 0.6, u_sunDir.x));   // v1.1.1: mornings only (the sun is in the east)
@@ -503,12 +518,13 @@ void main(){
   float sh = shadowAt(v_wpos, vec3(0.0, 1.0, 0.0));
   vec3 c = outColor(lambert(alb, n, sh));
   c = mix(c, fogTint(v_wpos), fogGround(v_wpos, v_depth));
+  c += lampHaze(v_wpos);   // v1.3.27
   fragColor = vec4(c, 1.0);
 }
 )";
 
 GLuint g_vao = 0, g_vbo = 0, g_leafVao = 0, g_leafVbo = 0;
-GLuint g_meshVbo = 0; int g_meshN = 0, g_meshN1 = 0, g_meshN2 = 0;   // v1.3.12: 3D blade clump; v1.3.13: + mid clump (10 wider blades) after it
+GLuint g_meshVbo = 0; int g_meshN = 0, g_meshN1 = 0, g_meshN2 = 0, g_meshW0 = 0, g_meshW1 = 0;   // v1.3.12: 3D blade clump; v1.3.13: + mid clump (10 wider blades) after it
 GLuint g_grassTex = 0;
 const bool g_farBlades = std::getenv("HW_FARGRASS") != nullptr;  // HW_FARGRASS=1: old far blade rings back  // assets/textures/grass_atlas.png: 8 real blades + 4 composed clumps (built offline from Foliage001)
 Texture g_density;
@@ -535,6 +551,10 @@ uniform vec3 u_cp;
 uniform vec4 u_ring;
 uniform float u_ringIn, u_dens;
 uniform mat4 u_vp;
+uniform float u_wildSel, u_snowC, u_wildForceC;
+uniform sampler2D u_detailMapC;   // same textures and maths as the vertex shader's wild-meadow split (v1.3.27)
+uniform sampler2D u_noiseTexC;
+float vnz(vec2 q){ vec2 i = floor(q), f = fract(q); f = f * f * (3.0 - 2.0 * f); return textureLod(u_noiseTexC, (i + f + 0.5) * (1.0 / 256.0), 0.0).r; }
 void main(){
   uint i = gl_GlobalInvocationID.x;
   if (i >= u_n) return;
@@ -543,6 +563,12 @@ void main(){
   float d = distance(p, u_cp.xz);
   if (d > u_ring.z || d < u_ring.y - u_ringIn) return;
   if (h.z > g.b0.w * u_dens) return;
+  if (u_wildSel > 0.5) {
+    float wW = smoothstep(0.84, 0.95, textureLod(u_detailMapC, (p + 852.5) * (1.0 / 1705.0), 0.0).r) * smoothstep(0.40, 0.62, vnz(p * 0.016)) * (1.0 - u_snowC);
+    if (u_wildForceC > 0.5) wW = 1.0;
+    bool isW = fract(h.x * 13.7 + h.w * 3.1) < wW;
+    if ((u_wildSel > 1.5) != isW) return;
+  }
   float fade = u_ring.w;
   float ringK = (1.0 - smoothstep(u_ring.z - fade, u_ring.z, d)) * (u_ring.y > 0.0 ? smoothstep(u_ring.y - u_ringIn, u_ring.y, d) : 1.0);
   if (fract(h.x * 17.31 + h.z * 5.77 + h.w * 3.3) > ringK) return;
@@ -845,6 +871,17 @@ void init() {
         if (n1 > 0 && mb.size() >= o2 + 4) { std::memcpy(&n2, mb.data() + o2, 4); if (n2 < 0 || mb.size() < o2 + 4 + (size_t)n2 * 32) n2 = 0; }
         if (n2 > 0) vb.insert(vb.end(), mb.begin() + o2 + 4, mb.begin() + o2 + 4 + (size_t)n2 * 32);
         g_meshN2 = n2;
+        // v1.3.27: wild-grass clumps (long thin arching blades) for open meadows: near and mid versions
+        size_t o3 = o2 + 4 + (size_t)n2 * 32;
+        int32_t nw[2] = {0, 0};
+        for (int k = 0; k < 2 && n2 > 0; k++) {
+          if (mb.size() < o3 + 4) break;
+          std::memcpy(&nw[k], mb.data() + o3, 4);
+          if (nw[k] <= 0 || mb.size() < o3 + 4 + (size_t)nw[k] * 32) { nw[k] = 0; break; }
+          vb.insert(vb.end(), mb.begin() + o3 + 4, mb.begin() + o3 + 4 + (size_t)nw[k] * 32);
+          o3 += 4 + (size_t)nw[k] * 32;
+        }
+        if (nw[1] > 0) { g_meshW0 = nw[0]; g_meshW1 = nw[1]; }
         glGenBuffers(1, &g_meshVbo);
         glBindBuffer(GL_ARRAY_BUFFER, g_meshVbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)vb.size(), vb.data(), GL_STATIC_DRAW);
@@ -991,6 +1028,15 @@ void draw() {
     else if (tuft) { vFirst = 21; vCount = 9; }
     else if (g_grassTex) { vFirst = 30; vCount = 18; }
     const bool useGc = vCount > 0 && gcAvailable();
+    // v1.3.27: wild meadows: rings 0-1 draw twice through the GPU cull (normal clumps, then the wild clumps); ring 2
+    // grows its far tufts taller and paler in the same patches so the meadow reads the same into the distance
+    // v1.3.27: wild meadows tried and rejected by the player (the short 3D tufts looked better): kept switched off
+    const bool wildRing = false;
+    s.set1f("u_wildOn", 0.0f);
+    s.set1f("u_wildSel", wildRing ? 1.0f : 0.0f);
+    s.set1f("u_selVS", 0.0f);
+    static const float wf = std::getenv("HW_WILDALL") ? 1.0f : 0.0f;
+    s.set1f("u_wildForce", wf);
     struct GcT { GLuint vbo; int n; };
     std::vector<GcT> gcTiles;
     float ts = GT * r.spacing;
@@ -1036,7 +1082,15 @@ void draw() {
         gfx::drawCalls++;
         g_lastBlades += t.n;
       }
+    for (int wp = 0; wp < (wildRing ? 2 : 1); wp++)
     if (useGc && !gcTiles.empty()) {
+      if (wp == 1) {   // v1.3.27: the wild pass: same tiles, the wild clump mesh, only the clumps in wild patches
+        vFirst = g_meshN + g_meshN1 + g_meshN2 + (ri == 1 ? g_meshW0 : 0);
+        vCount = ri == 1 ? g_meshW1 : g_meshW0;
+        s.use();
+        s.set1f("u_wildSel", 2.0f);
+        s.set1f("u_meshSpread", ri == 1 ? 1.15f : 0.75f);
+      }
       size_t total = 0;
       for (auto& g : gcTiles) total += (size_t)g.n;
       if (!g_gcOut) { glGenBuffers(1, &g_gcOut); glGenBuffers(1, &g_gcCmd); }
@@ -1060,6 +1114,13 @@ void draw() {
       glUniform4f(lR, r.spacing, r.rIn, r.rOut, r.fade);
       glUniform1f(lRi, tuft ? 14.0f : ri > 0 ? rings[ri - 1].fade : r.fade);
       glUniform1f(lD, r.density * snowK);
+      static GLint lWs = glGetUniformLocation(g_gcProg, "u_wildSel"), lSn = glGetUniformLocation(g_gcProg, "u_snowC"),
+                   lDm = glGetUniformLocation(g_gcProg, "u_detailMapC"), lNz = glGetUniformLocation(g_gcProg, "u_noiseTexC");
+      glUniform1f(lWs, wildRing ? (wp == 1 ? 2.0f : 1.0f) : 0.0f);
+      glUniform1f(lSn, season.snow);
+      glUniform1i(lDm, 16);   // the global detail map and noise texture units (render.cpp)
+      glUniform1i(lNz, 6);
+      glUniform1f(glGetUniformLocation(g_gcProg, "u_wildForceC"), std::getenv("HW_WILDALL") ? 1.0f : 0.0f);
       glUniformMatrix4fv(lVp, 1, GL_FALSE, cam.viewProj.m);
       glBindBufferBase(gfx::SHADER_STORAGE_BUFFER, 1, g_gcOut);
       glBindBufferBase(gfx::SHADER_STORAGE_BUFFER, 2, g_gcCmd);

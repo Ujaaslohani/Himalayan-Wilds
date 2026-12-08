@@ -1380,6 +1380,12 @@ int main(int argc, char** argv) {
         for (int k = 0; k < 3; k++) { Structure st; st.uid = 90000 + k; st.kind = SK_PATH; st.x = -9.0f + k * 2.0f; st.z = 15.0f; st.y = world::getTerrainHeight(st.x, st.z); st.rot = 0.3f; A.structures.push_back(st); }
         app::refreshWorld(); look(-7.0f, 8.5f, 3.14159265f, -0.5f)(); player::syncFeet(); }});
       g.push_back({0, "trailtile", [=] { restoreSeason(2, 3, 12.0f); forest::seasonJumped(); E.time = 12.0f; E.cutscene.dur = 0; E.time = 11.0f; look(48.2f, 19.6f, 2.6f, -0.8f)(); player::syncFeet(); }});
+      // v1.3.25: stealth regression: the band is placed 75 m away (first sight check says "no"), then you walk up to them
+      g.push_back({0, "bst0", [=] { screens::openOptions(false); A.menuOpen = false; A.tab = Tab::None; A.status = Status::Playing; restoreSeason(2, 2, 11); E.time = 11.0f; E.player.hp = 1e6f; E.player.maxHp = 1e6f;
+        look(4, 16, 0.3f, -0.05f)(); extras::debugBandits(4 - std::sin(0.3f) * 75, 16 - std::cos(0.3f) * 75, 6); }});
+      g.push_back({0, "bst1", [=] { E.player.hp = 1e6f; float bx, bz; extras::banditCamp(bx, bz); look(bx + 6, bz + 6, std::atan2(6.0f, 6.0f), -0.05f)(); }});
+      g.push_back({0, "bst2", [=] { E.player.hp = 1e6f; }});
+      g.push_back({0, "vnight", [=] { restoreSeason(2, 3, 21.5f); forest::seasonJumped(); E.time = 21.5f; E.cutscene.dur = 0; look(6.0f, 5.7f, 3.4f, -0.12f)(); player::syncFeet(); }});   // v1.3.27 lamp haze / wet reflections
       for (int wi = 0; wi < 15; wi++)   // v1.3.15: walk back from the player's jalapeno (98.5, 33.9) in 0.5 m steps
         g.push_back({0, "uwalk" + std::to_string(wi), [=] { if (wi == 0) { if (const char* ur = std::getenv("HW_UNDERR")) { g_settings.undergrowthRadius = (float)std::atof(ur); forest::markDirty(); } restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; }
           float d = 1.0f + 0.5f * wi; look(98.5f, 33.9f - d, 3.14159265f, -0.25f)(); player::syncFeet(); forest::dbgSlot("Jalapeno.glb", 98.5f, 33.9f); }});

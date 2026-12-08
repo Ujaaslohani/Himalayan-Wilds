@@ -279,6 +279,7 @@ void main(){
   col = mix(col, fogTint(v_wpos) * 1.05 + vec3(0.04), veil);
   alpha = max(alpha, veil * 0.8);
   col = mix(col, fogTint(v_wpos), fogObject(v_wpos, v_depth));
+  col += lampHaze(v_wpos);   // v1.3.27
   fragColor = vec4(col, alpha);
 }
 )";

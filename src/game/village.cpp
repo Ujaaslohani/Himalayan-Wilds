@@ -21,6 +21,9 @@
 #include "../world/forest.h"
 #include "../render/render.h"
 #include <map>
+#include <queue>
+#include <chrono>
+#include <algorithm>
 #include <set>
 
 const char* STAGE_NAMES[5] = {"Clearing", "Growing Village", "Established Settlement", "Market Town", "Temple Town"};
@@ -137,6 +140,100 @@ bool workSpot(Resident& r, float& ox, float& oz) {
 }
 
 // long walks follow the nearest road: join it, walk along its points, leave it near the target
+// ---- v1.3.27: real pathfinding round buildings, walls, racks and trees (grid A*, the idea behind Recast/Detour scaled
+// to what a village needs). A 0.5 m grid in a window round the trip; a cell is blocked if a 0.35 m walker standing there
+// would be pushed by the same collision the walker obeys. Cells are tested lazily (only those the search touches), the
+// result is string-pulled into a few straight legs, so walkers go round a hut's corner instead of into its wall.
+static int g_navCalls = 0, g_navLegs = 0, g_stuckEv = 0; static double g_navMs = 0;   // HW_NAVLOG statistics
+static bool navBlocked(float x, float z) {
+  float ax = x, az = z;
+  resolveBuildingCollision(ax, az, 0.35f);
+  forest::resolveTreeCollision(ax, az, 0.35f);
+  return (ax - x) * (ax - x) + (az - z) * (az - z) > 0.0004f;
+}
+static bool navLine(float ax, float az, float bx, float bz) {
+  float d = hypot2(bx - ax, bz - az);
+  int n = std::max(1, (int)(d / 0.35f));
+  for (int i = 1; i <= n; i++) { float t = (float)i / n; if (navBlocked(ax + (bx - ax) * t, az + (bz - az) * t)) return false; }
+  return true;
+}
+// appends waypoints from (ax, az) to (bx, bz) (not including the start); false if no way was found (out untouched)
+static bool navPath(float ax, float az, float bx, float bz, std::vector<P2>& out) {
+  if (navLine(ax, az, bx, bz)) { out.push_back({bx, bz}); return true; }
+  g_navLegs++;
+  const float C = 0.5f;
+  float dist = hypot2(bx - ax, bz - az);
+  if (dist > 60.0f) return false;
+  const float half = std::min(48.0f, dist * 0.5f + 14.0f);
+  const float cx = (ax + bx) * 0.5f, cz = (az + bz) * 0.5f, ox = cx - half, oz = cz - half;
+  const int N = (int)(2 * half / C);
+  auto idx = [&](int i, int j) { return j * N + i; };
+  auto cellOf = [&](float x, float z, int& i, int& j) { i = (int)((x - ox) / C); j = (int)((z - oz) / C); return i >= 0 && j >= 0 && i < N && j < N; };
+  int si, sj, gi, gj;
+  if (!cellOf(ax, az, si, sj) || !cellOf(bx, bz, gi, gj)) return false;
+  std::vector<int8_t> blk((size_t)N * N, -1);           // -1 untested, 0 free, 1 blocked
+  std::vector<float> gs((size_t)N * N, 1e9f);
+  std::vector<int> par((size_t)N * N, -1);
+  auto isBlk = [&](int i, int j) {
+    int8_t& b = blk[(size_t)idx(i, j)];
+    if (b < 0) b = navBlocked(ox + (i + 0.5f) * C, oz + (j + 0.5f) * C) ? 1 : 0;
+    return b == 1;
+  };
+  using QE = std::pair<float, int>;
+  std::priority_queue<QE, std::vector<QE>, std::greater<QE>> open;
+  auto hfn = [&](int i, int j) { float dx = std::fabs((float)(i - gi)), dz = std::fabs((float)(j - gj)); return C * (std::max(dx, dz) + 0.414f * std::min(dx, dz)); };
+  gs[(size_t)idx(si, sj)] = 0; open.push({hfn(si, sj), idx(si, sj)});
+  int found = -1, expand = 0;
+  static const int DI[8] = {1, -1, 0, 0, 1, 1, -1, -1}, DJ[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+  while (!open.empty() && expand < 14000) {
+    auto [f, c] = open.top(); open.pop();
+    int i = c % N, j = c / N;
+    if (f > gs[(size_t)c] + hfn(i, j) + 1e-3f) continue;
+    expand++;
+    if (std::abs(i - gi) <= 2 && std::abs(j - gj) <= 2) { found = c; break; }   // within 1 m: the goal itself may sit against a wall (doors)
+    for (int k = 0; k < 8; k++) {
+      int ni = i + DI[k], nj = j + DJ[k];
+      if (ni < 0 || nj < 0 || ni >= N || nj >= N || isBlk(ni, nj)) continue;
+      if (k >= 4 && (isBlk(i + DI[k], j) || isBlk(i, j + DJ[k]))) continue;   // no corner cutting
+      float ng = gs[(size_t)c] + (k < 4 ? C : C * 1.414f);
+      int nc = idx(ni, nj);
+      if (ng < gs[(size_t)nc]) { gs[(size_t)nc] = ng; par[(size_t)nc] = c; open.push({ng + hfn(ni, nj), nc}); }
+    }
+  }
+  if (found < 0) return false;
+  std::vector<P2> raw;
+  for (int c = found; c >= 0; c = par[(size_t)c]) raw.push_back({ox + (c % N + 0.5f) * C, oz + (c / N + 0.5f) * C});
+  std::reverse(raw.begin(), raw.end());
+  raw.push_back({bx, bz});
+  // string pulling: from each corner, jump to the furthest point still in a straight clear line
+  float px = ax, pz = az;
+  size_t k = 0;
+  while (k < raw.size()) {
+    size_t far = k;
+    for (size_t m = raw.size() - 1; m > k; m--) if (navLine(px, pz, raw[m][0], raw[m][1])) { far = m; break; }
+    out.push_back(raw[far]);
+    px = raw[far][0]; pz = raw[far][1];
+    k = far + 1;
+  }
+  return true;
+}
+// replaces the first and last legs of the planned route (or the whole trip when it has no road part) with paths
+// that go round obstacles
+static void navRoute(Resident& r) {
+  auto t0 = std::chrono::steady_clock::now();
+  struct Tm { std::chrono::steady_clock::time_point t0; ~Tm() { g_navMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); g_navCalls++; } } tm{t0};
+  std::vector<P2> out;
+  if (r.path.empty()) { if (navPath(r.x, r.z, r.tx, r.tz, out)) { out.pop_back(); r.path = out; } return; }
+  std::vector<P2> head, tail;
+  if (navPath(r.x, r.z, r.path.front()[0], r.path.front()[1], head)) head.pop_back();
+  if (navPath(r.path.back()[0], r.path.back()[1], r.tx, r.tz, tail)) tail.pop_back();
+  std::vector<P2> np = head;
+  np.insert(np.end(), r.path.begin(), r.path.end());
+  np.insert(np.end(), tail.begin(), tail.end());
+  r.path = np;
+  r.pathI = 0;
+}
+
 static void planRoute(Resident& r) {
   r.path.clear(); r.pathI = 0;
   float dist = hypot2(r.tx - r.x, r.tz - r.z);
@@ -322,6 +419,7 @@ out vec4 fragColor;
 void main(){
   vec3 c = outColor(v_col);
   c = mix(c, fogTint(v_wpos), fogObject(v_wpos, v_depth));
+  c += lampHaze(v_wpos);   // v1.3.27
   fragColor = vec4(c, 1.0);
 }
 )";
@@ -586,6 +684,30 @@ int nearPositions(float x, float z, float r, float* out, int maxN) {
 }
 
 void updateResidents(float dt) {
+  if (static bool done = false; !done && std::getenv("HW_NAVTEST")) {   // v1.3.27 test: 300 random trips through the village
+    done = true;
+    int ok = 0, fail = 0, direct = 0, startBlk = 0; double ms = 0; size_t legs = 0; int bad = 0;
+    uint32_t sd = 12345;
+    auto rr = [&]() { sd = sd * 1664525u + 1013904223u; return (sd >> 8) * (1.0f / 16777216.0f); };
+    for (int i = 0; i < 300; i++) {
+      float a = rr() * TAU, b = rr() * TAU, ra = 4 + rr() * 30, rb = 4 + rr() * 30;
+      float ax = std::cos(a) * ra, az = std::sin(a) * ra, bx = std::cos(b) * rb, bz = std::sin(b) * rb;
+      if (navBlocked(ax, az) || navBlocked(bx, bz)) { startBlk++; continue; }
+      if (navLine(ax, az, bx, bz)) { direct++; continue; }
+      std::vector<P2> out;
+      auto t0 = std::chrono::steady_clock::now();
+      bool f = navPath(ax, az, bx, bz, out);
+      ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (!f) { fail++; continue; }
+      ok++; legs += out.size();
+      float px = ax, pz = az;
+      for (auto& w : out) { if (!navLine(px, pz, w[0], w[1])) { bad++; break; } px = w[0]; pz = w[1]; }
+    }
+    std::printf("NAVTEST: straight line clear %d, needed a way round %d (found %d, failed %d, %d paths crossing an obstacle), avg %.2f ms, %.1f legs, endpoints inside obstacles %d\n",
+                direct, ok + fail, ok, fail, bad, (ok + fail) ? ms / (ok + fail) : 0.0, ok ? (double)legs / ok : 0.0, startBlk);
+  }
+  { static const bool nl = std::getenv("HW_NAVLOG") != nullptr; static float acc = 0; acc += dt;
+    if (nl && acc > 5.0f) { acc = 0; std::printf("nav: %d plans, %d needed a way round, %.2f ms avg, %d stuck events\n", g_navCalls, g_navLegs, g_navCalls ? g_navMs / g_navCalls : 0.0, g_stuckEv); } }
   bool night = E.daylight < 0.25f;
   bool fest = E.festival.t > 0;
   if (fest) E.festival.t = std::max(0.0f, E.festival.t - dt);
@@ -646,13 +768,13 @@ void updateResidents(float dt) {
       r.speed = std::max(0.0f, r.speed - dt * 4);
       r.t -= dt;
       if (r.working && r.speed < 0.1f) r.phase += dt * 5;
-      if (r.t <= 0 || (E.raid.active && !r.goingHome) || (fest && hypot2(r.x, r.z) > 8)) { pickTarget(r, night); if (!fest) planRoute(r); r.mode = RM_WALK; r.t = 40 + r.path.size() * 3.0f; }
+      if (r.t <= 0 || (E.raid.active && !r.goingHome) || (fest && hypot2(r.x, r.z) > 8)) { pickTarget(r, night); if (!fest) { planRoute(r); navRoute(r); } r.mode = RM_WALK; r.t = 40 + r.path.size() * 3.0f; }
     } else {
       // current steering target: next road waypoint, or the final destination
       float gx = r.tx, gz = r.tz;
       if (r.pathI < r.path.size()) {
         gx = r.path[r.pathI][0]; gz = r.path[r.pathI][1];
-        if (hypot2(gx - r.x, gz - r.z) < 1.5f) { r.pathI++; continue; }
+        if (hypot2(gx - r.x, gz - r.z) < 1.0f) { r.pathI++; continue; }   // v1.3.27: 1 m (was 1.5): path corners hug obstacles
       }
       float dx = gx - r.x, dz = gz - r.z;
       if (r.pathI < r.path.size()) { r.speed += (1.25f - r.speed) * std::min(1.0f, dt * 3); r.yaw = turnToward(r.yaw, std::atan2(dx, dz), dt * 3.5f); r.t -= dt; goto moveStep; }
@@ -718,9 +840,9 @@ void updateResidents(float dt) {
       if (r.stuckT > 1.5f) {
         // v1.3.22: stuck: first try the other side, then a wide sidestep; only after that give up on the target
         if (hypot2(r.x - r.lastX, r.z - r.lastZ) < 0.4f) {
-          r.stuckN++;
+          r.stuckN++; g_stuckEv++;
           if (r.stuckN == 1) { r.avoidSide = r.avoidSide ? -r.avoidSide : 1; r.avoidYaw = r.yaw + r.avoidSide * 1.6f; r.avoidT = 1.2f; }
-          else if (r.stuckN == 2) { r.avoidYaw = r.yaw + PI * 0.75f * (r.avoidSide ? r.avoidSide : 1); r.avoidT = 1.6f; }
+          else if (r.stuckN == 2) { r.path.clear(); r.pathI = 0; navRoute(r); r.avoidT = 0; }   // v1.3.27: still stuck: plan a fresh way round
           else { r.mode = RM_IDLE; r.t = 0.3f; r.stuckN = 0; r.avoidSide = 0; }
         } else r.stuckN = 0;
         r.stuckT = 0; r.lastX = r.x; r.lastZ = r.z;

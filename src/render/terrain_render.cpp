@@ -743,12 +743,23 @@ void main(){
     vec3 skyR = mix(u_fogCol.rgb, u_misc.rgb, 0.4) * (0.35 + 0.65 * u_daylight);
     litT = mix(litT, skyR * 0.6, puddle * (0.35 + 0.6 * fr));
     litT += u_sunCol.rgb * pow(max(dot(reflect(-u_sunDir.xyz, nb), Vt), 0.0), 60.0) * sh * (0.15 + puddle) * wetG * 0.3;
+    // v1.3.27: wet ground mirrors the lamps: follow the reflected view ray up to lamp height and read the baked lamp
+    // light there; puddles reflect sharply, merely wet ground gives a dimmer smeared glint (rough surface)
+    vec3 Rr = reflect(-Vt, nb);
+    if (Rr.y > 0.04) {
+      float lh0 = texture(u_detailMap, envUV(v_wpos.xz)).b * 1000.0 - 100.0;
+      vec3 Pr = v_wpos + Rr * (max(lh0 + 2.2 - v_wpos.y, 0.5) / Rr.y);
+      float lr = texture(u_detailMap, envUV(Pr.xz)).g;
+      float night = 1.0 - smoothstep(0.3, 0.55, u_daylight);
+      litT += vec3(1.0, 0.58, 0.26) * lr * lr * 9.0 * (puddle * 1.0 + wetG * 0.35) * night;
+    }
   }
   if (wetG <= 0.01 && puddle > 0.01) { vec3 Vt = normalize(u_camPos - v_wpos); litT += u_sunCol.rgb * pow(max(dot(reflect(-u_sunDir.xyz, nb), Vt), 0.0), 40.0) * sh * puddle * 0.5; }   // ice glints
   vec3 c = outColor(litT);
   c = mix(c, fogTint(v_wpos), fogGround(v_wpos, v_depth));
   if (fd > 32.0) c = mix(c, v_farCol, smoothstep(32.0, 40.0, fd));  // full procedural detail ends at 40 m (was 50): ~1/3 fewer expensive pixels
   if (fd > 32.0 && fcov > 0.0) c = mix(c, mix(outColor(lambert(fcol, vec3(0.0, 1.0, 0.0), sh)), fogTint(v_wpos), fogGround(v_wpos, v_depth)), fcov * smoothstep(32.0, 40.0, fd));
+  c += lampHaze(v_wpos);   // v1.3.27
   fragColor = vec4(c, 1.0);
 }
 #endif

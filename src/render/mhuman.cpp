@@ -122,6 +122,7 @@ void main(){
   lit += (1.0 - skinW) * fab * 0.02 * u_hemiSky.rgb * (0.5 + 0.5 * n.y);   // fibres scatter a little sky light
   vec3 c = outColor(lit);
   c = mix(c, fogTint(v_wpos), fogObject(v_wpos, v_depth));
+  c += lampHaze(v_wpos);   // v1.3.27
   fragColor = vec4(c, 1.0);
 #endif
 }

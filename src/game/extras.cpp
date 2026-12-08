@@ -103,6 +103,8 @@ struct Bandit {
   bool hitHead = false, fallFwd = false;         // headshot flinch; shot from behind: he pitches forward when he dies
 };
 float g_awareK = 0, g_awareX = 0, g_awareZ = 0;  // the closest-to-spotting bandit (HUD hint)
+unsigned g_bFrame = 0;   // v1.3.25: bandit update frames (staggers the sight checks)
+bool g_bNear = false;    // v1.3.25: the player is within a camp's engage range (HUD detection meter)
 // does this bandit see the player? view cone, range, and tree trunks / ridges in the way
 static bool banditSees(const Bandit& b, const Vec3& p, float range) {
   float dx = p.x - b.x, dz = p.z - b.z, d = hypot2(dx, dz);
@@ -764,6 +766,12 @@ bool banditsActive() { return g_banditOn; }
 bool banditCamp(float& x, float& z) { x = g_campX; z = g_campZ; return g_banditOn; }
 int banditLevel() { return g_campLevel; }
 float banditAwareness(float& x, float& z) { x = g_awareX; z = g_awareZ; return g_awareK; }
+// v1.3.25: for the HUD detection meter: 0 hidden / 1 near a camp, unseen or being noticed / 2 spotted (they are fighting)
+int banditStealthState() {
+  if (!g_banditOn || !g_bNear) return 0;
+  for (auto& b : g_bandits) if (b.hp > 0 && b.alert) return 2;
+  return 1;
+}
 int banditHeads(float* xyz, int maxN) {
   if (!g_banditOn) return 0;
   int n = 0;
@@ -924,17 +932,24 @@ void update(float dt) {
     const float spotT = skills::spotTime();
     bool camp = false;
     g_awareK = 0;
+    g_bFrame++;
+    g_bNear = pCamp < 110;
     for (auto& b : g_bandits) {
       if (b.hp <= 0) continue;
       if (!b.alert && E.playing && pCamp < 110) {
         // the sight ray (trunks, terrain) is re-cast ~8 times a second per bandit, staggered; between casts he keeps
         // the last answer
-        static unsigned tick = 0; tick++;
+        // v1.3.25: the stagger counter now advances once per frame. It used to advance once per bandit, so with an even
+        // number of unaware bandits (a normal camp of 6 or 8) (tick + 3*i) % 8 never hit 0 again: each bandit kept his
+        // very first answer forever and never noticed you standing in front of him
         size_t bi = (size_t)(&b - &g_bandits[0]);
-        if ((tick + bi * 3) % 8 == 0 || b.sawLast < 0) b.sawLast = banditSees(b, p, sightR) ? 1 : 0;
+        if ((g_bFrame + bi * 3) % 8 == 0 || b.sawLast < 0) b.sawLast = banditSees(b, p, sightR) ? 1 : 0;
         if (b.sawLast == 1) {
           b.seeT += dt; b.lostT = 0;
           if (hypot2(p.x - b.x, p.z - b.z) < (crouch ? 4.0f : 9.0f)) b.seeT = spotT;   // right in front of him: seen at once
+        }
+        else if (hypot2(p.x - b.x, p.z - b.z) < (crouch ? 2.5f : E.player.moving ? 7.0f : 4.5f)) {
+          b.seeT += dt * 0.5f; b.lostT = 0;   // v1.3.25: he hears you right behind him (footsteps): noticed at half speed
         }
         else if ((b.lostT += dt) > 0.35f) b.seeT = 0;           // a short blink (a sapling, a stumble) doesn't reset him
         if (b.seeT >= spotT) b.alert = true;
@@ -944,9 +959,8 @@ void update(float dt) {
       if (b.alert && E.playing) {
         // in a fight he keeps checking whether he can see you (the stealth cast above only runs while unaware):
         // without this a bandit alerted by a hit kept "lost you" forever and never drew his bow again
-        static unsigned tick2 = 0; tick2++;
         size_t bi = (size_t)(&b - &g_bandits[0]);
-        if ((tick2 + bi * 3) % 4 == 0) {
+        if ((g_bFrame + bi * 3) % 4 == 0) {   // v1.3.25: per-frame counter (same bug as above)
           Bandit look = b; look.look = 0;
           float dxp = p.x - b.x, dzp = p.z - b.z;
           look.yaw = std::atan2(dxp, dzp);   // alert: he is looking for you, not straight ahead

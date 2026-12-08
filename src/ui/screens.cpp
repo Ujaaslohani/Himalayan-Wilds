@@ -592,6 +592,29 @@ void drawHud(float W, float H) {
       tri({px + sa * s, py - ca * s}, {px + ca * s * 0.8f, py + sa * s * 0.8f}, {px - ca * s * 0.8f, py - sa * s * 0.8f}, col);
       if (k > 0.5f) text("!", px - sa * 13, py + ca * 13, 13, col, SANS, 1);
     }
+    // v1.3.25: detection meter (top centre) whenever you are near a bandit camp: an eye that opens and a bar that fills
+    // as the most watchful bandit holds you in sight; "SPOTTED" once the band is fighting
+    // v1.3.26: only while you are actually being noticed (like the compass, not a permanent bar), plus a brief
+    // "SPOTTED" flash when the band turns on you; nothing at all while you stay hidden
+    int st = extras::banditStealthState();
+    static double spottedAt = -1;
+    static int lastSt = 0;
+    if (st == 2 && lastSt != 2) spottedAt = t;
+    lastSt = st;
+    bool showSpot = st == 2 && t - spottedAt < 3.0;
+    if ((st == 1 && k > 0.03f) || showSpot) {
+      float mw = 190, mx = cx - mw / 2, my = 150;   // below the compass and its markers
+      bool spotted = st == 2;
+      float fill = spotted ? 1.0f : clampf(k, 0, 1);
+      uint32_t barC = spotted ? C("#ef4444") : fill < 0.5f ? C("#fde68a") : fill < 0.85f ? C("#fb923c") : C("#ef4444");
+      const char* lbl = spotted ? "SPOTTED" : fill < 0.5f ? "Being noticed" : "Almost seen!";
+      rect(Rect{mx - 2, my - 2, mw + 4, 12}, C("#000000", 0.45f), 4);
+      if (fill > 0.005f) rect(Rect{mx, my, mw * fill, 8}, barC, 3);
+      float er = 4 + 5 * (spotted ? 1.0f : fill), ex = cx, ey = my - 14;   // the eye opens with the bar
+      circle(ex, ey, er, C(spotted ? "#ef4444" : "#ffffff", 0.85f));
+      circle(ex, ey, er * 0.5f, C("#111111", 0.9f));
+      text(lbl, cx - textWidth(lbl, 13, SANS) / 2, my + 20, 13, spotted ? C("#ef4444") : C("#f5f0e6", 0.9f), SANS);
+    }
   }
 
   float vig = std::max(0.0f, std::max(0.75f - (float)(t - g_knockT) / 0.9f, E.player.hp < 35 ? 0.3f + 0.15f * std::sin((float)t * 1000 / 180) : 0.0f));

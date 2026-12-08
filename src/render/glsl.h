@@ -339,6 +339,25 @@ float fogObjectBase(vec3 wp, float depth){
   float x = clamp((depth - fn) / max(ff - fn, 1.0), 0.0, 1.0);
   return sqrt(x) * (2.0 - sqrt(x)) * 0.92;
 }
+// v1.3.27: lamp glow in the night air. Six samples of the baked lamp-light map (envmap detail map g = light, b = light
+// height) along the line of sight from the eye, out to 36 m: warm light scattered by the air builds up around every
+// lamp, lantern and hearth and shows as a soft halo, stronger in rain. Night only (zero cost by day: early return).
+vec3 lampHaze(vec3 wp){
+  float night = 1.0 - smoothstep(0.3, 0.55, u_daylight);
+  if (night < 0.01) return vec3(0.0);
+  vec3 d = wp - u_camPos;
+  float L = min(length(d), 36.0);
+  vec3 dir = d / max(length(d), 1e-3);
+  float j = fract(sin(dot(wp.xz + wp.y, vec2(12.9898, 78.233))) * 43758.5453);   // per-pixel jitter: no banding
+  float acc = 0.0;
+  for (int i = 0; i < 6; i++) {
+    vec3 q = u_camPos + dir * ((float(i) + j) / 6.0 * L);
+    vec4 dm = textureLod(u_detailMap, envUV(q.xz), 0.0);
+    float lh = dm.b * 1000.0 - 100.0;
+    acc += dm.g * dm.g * (1.0 - smoothstep(1.5, 4.5, abs(q.y - lh - 1.6)));   // the air around the lamp, not under the ground
+  }
+  return vec3(1.0, 0.58, 0.26) * acc * (L / 6.0) * 0.016 * night * (1.0 + 1.3 * u_rain);
+}
 vec3 fogTint(vec3 wp){
   // aerial perspective: haze brightens and warms toward the sun
   vec3 v = normalize(wp - u_camPos);
@@ -1148,6 +1167,7 @@ void main(){
 #endif
   vec3 c = outColor(lit);
   c = mix(c, fogTint(v_wpos), fogObject(v_wpos, v_depth));
+  c += lampHaze(v_wpos);   // v1.3.27
 #ifdef CUTOUT
   fragColor = vec4(c, base.a);
 #else

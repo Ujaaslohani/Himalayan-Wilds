@@ -152,6 +152,7 @@ void main(){
   if (u_shell > 0.0) lit *= mix(0.7, 1.12, u_shellK);   // the coat is darker down among the hairs, lighter at the tips
   vec3 c = outColor(lit);
   c = mix(c, fogTint(v_wpos), fogObject(v_wpos, v_depth));
+  c += lampHaze(v_wpos);   // v1.3.27
   fragColor = vec4(c, 1.0);
 #endif
 }

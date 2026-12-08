@@ -1448,6 +1448,7 @@ void main(){
   }
   vec3 c = outColor(lit);
   c = mix(c, fogTint(v_wpos), mix(fogObject(v_wpos, v_depth), fogGround(v_wpos, v_depth), smoothstep(60.0, 160.0, v_depth)));
+  c += lampHaze(v_wpos);   // v1.3.27
   fragColor = vec4(c, 1.0);
 }
 )";
@@ -1588,6 +1589,7 @@ void main(){
   }
   vec3 c = outColor(lit);
   c = mix(c, fogTint(wp), mix(fogObject(wp, v_depth), fogGround(wp, v_depth), smoothstep(60.0, 160.0, v_depth)));
+  c += lampHaze(wp);   // v1.3.27
   fragColor = vec4(c, 1.0);
 }
 )";
@@ -2745,6 +2747,7 @@ void main(){
   lit += sc * vec3(1.05, 1.15, 0.6) * u_sunCol.rgb * thru * mix(0.25, 0.85, sh) * 0.75;
   vec3 c = outColor(lit);
   c = mix(c, fogTint(wp), fogObject(wp, depth));
+  c += lampHaze(wp);   // v1.3.27
   fragColor = vec4(c, 1.0);
 }
 )";
