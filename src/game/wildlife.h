@@ -17,7 +17,8 @@ struct Animal {
   float t, hp, tx, tz, phase, pitch, aware, fall, downT, steerYaw, steerT;
   bool charged;
   float slow, cd;
-  float chaseVoiceT = 0;   // next growl while chasing the player
+  float chaseVoiceT = 0;
+  float flinch = 0;        // v1.3.34: 1 when hit, decays: a jolt of the body   // next growl while chasing the player
   Animal* prey;
   float leap, rear, hunger, lunge;
   bool raid;
@@ -52,5 +53,6 @@ void forEachWounded(const std::function<void(float, float, float, int)>& cb);  /
 void snapshot();          // remember positions before a fixed simulation step
 void setAlpha(float a);   // 0..1 blend between previous and current step for drawing
 float nearestPredator(float x, float z);
+float threat(float x, float z);   // v1.3.34: 0..1, hostile animal close by (drives the tension music)
 int nearPositions(float x, float z, float r, float* out, int maxN);  // (x, z, radius) triples
 }

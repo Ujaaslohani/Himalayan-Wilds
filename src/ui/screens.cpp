@@ -581,39 +581,39 @@ void drawHud(float W, float H) {
   if (hudShows(HUD_MARKERS)) drawWorldIcons(W, H);
   float cx = W / 2, cy = H / 2;
   {  // stealth: a mark around the crosshair pointing at the bandit who is noticing you; fills and reddens toward 3 s
+    // v1.3.28: detection compass round the reticle (replaces the top bar): only while a bandit is noticing you or the band
+    // is fighting you. A ring circles the crosshair; an arc and a pointer on it face the bandit (turning with you, like
+    // a compass): pale yellow -> orange -> red as he makes you out, solid red with the pointer on the nearest attacker
+    // once you are spotted
     float bx, bz, k = extras::banditAwareness(bx, bz);
-    if (k > 0.03f) {
+    int st = extras::banditStealthState();
+    bool spotted = st == 2;
+    if (spotted) extras::nearestAlertBandit(E.player.pos.x, E.player.pos.z, bx, bz);
+    if ((st == 1 && k > 0.03f) || spotted) {
       Vec3 f = render::cam.forward(); float fl = std::max(0.01f, hypot2(f.x, f.z)); f.x /= fl; f.z /= fl;
       float rx = bx - E.player.pos.x, rz = bz - E.player.pos.z;
-      float a = std::atan2(rx * -f.z + rz * f.x, rx * f.x + rz * f.z);
-      float R = 58, sa = std::sin(a), ca = std::cos(a), s = 7 + 5 * k;
-      float px = cx + sa * R, py = cy - ca * R;
-      uint32_t col = k < 0.5f ? C("#fde68a", 0.35f + k) : C(k < 0.85f ? "#fb923c" : "#ef4444", 0.6f + 0.4f * k);
-      tri({px + sa * s, py - ca * s}, {px + ca * s * 0.8f, py + sa * s * 0.8f}, {px - ca * s * 0.8f, py - sa * s * 0.8f}, col);
-      if (k > 0.5f) text("!", px - sa * 13, py + ca * 13, 13, col, SANS, 1);
-    }
-    // v1.3.25: detection meter (top centre) whenever you are near a bandit camp: an eye that opens and a bar that fills
-    // as the most watchful bandit holds you in sight; "SPOTTED" once the band is fighting
-    // v1.3.26: only while you are actually being noticed (like the compass, not a permanent bar), plus a brief
-    // "SPOTTED" flash when the band turns on you; nothing at all while you stay hidden
-    int st = extras::banditStealthState();
-    static double spottedAt = -1;
-    static int lastSt = 0;
-    if (st == 2 && lastSt != 2) spottedAt = t;
-    lastSt = st;
-    bool showSpot = st == 2 && t - spottedAt < 3.0;
-    if ((st == 1 && k > 0.03f) || showSpot) {
-      float mw = 190, mx = cx - mw / 2, my = 150;   // below the compass and its markers
-      bool spotted = st == 2;
+      float a = std::atan2(rx * -f.z + rz * f.x, rx * f.x + rz * f.z);   // 0 = straight ahead, + = to the right
       float fill = spotted ? 1.0f : clampf(k, 0, 1);
-      uint32_t barC = spotted ? C("#ef4444") : fill < 0.5f ? C("#fde68a") : fill < 0.85f ? C("#fb923c") : C("#ef4444");
-      const char* lbl = spotted ? "SPOTTED" : fill < 0.5f ? "Being noticed" : "Almost seen!";
-      rect(Rect{mx - 2, my - 2, mw + 4, 12}, C("#000000", 0.45f), 4);
-      if (fill > 0.005f) rect(Rect{mx, my, mw * fill, 8}, barC, 3);
-      float er = 4 + 5 * (spotted ? 1.0f : fill), ex = cx, ey = my - 14;   // the eye opens with the bar
-      circle(ex, ey, er, C(spotted ? "#ef4444" : "#ffffff", 0.85f));
-      circle(ex, ey, er * 0.5f, C("#111111", 0.9f));
-      text(lbl, cx - textWidth(lbl, 13, SANS) / 2, my + 20, 13, spotted ? C("#ef4444") : C("#f5f0e6", 0.9f), SANS);
+      uint32_t col = spotted ? C("#ef4444") : fill < 0.5f ? C("#fde047", 0.9f) : C(fill < 0.85f ? "#fb923c" : "#ef4444");
+      const float R = 34;
+      auto arc = [&](float a0, float a1, float r, float w, uint32_t c) {
+        int n = std::max(3, (int)(std::fabs(a1 - a0) / 0.025f));
+        for (int i = 0; i < n; i++) {
+          float u0 = a0 + (a1 - a0) * i / n, u1 = a0 + (a1 - a0) * (i + 1) / n;
+          float e = 0.006f;   // segments overlap a little: a solid ring, not dashes
+          line(cx + std::sin(u0 - e) * r, cy - std::cos(u0 - e) * r, cx + std::sin(u1 + e) * r, cy - std::cos(u1 + e) * r, w, c);
+        }
+      };
+      arc(0, TAU, R, 4.0f, C("#000000", 0.45f));                         // the compass ring (dark backing reads on fire and snow)
+      arc(0, TAU, R, 1.6f, spotted ? C("#ef4444", 0.7f) : C("#ffffff", 0.45f));
+      float span = spotted ? 0.9f : 0.25f + 0.65f * fill;                // the arc grows as he makes you out
+      arc(a - span * 0.5f, a + span * 0.5f, R, 8.0f, C("#000000", 0.5f));
+      arc(a - span * 0.5f, a + span * 0.5f, R, 5.5f, col);
+      float sa = std::sin(a), ca = std::cos(a), ps = 12 + 5 * fill;      // pointer just outside the ring, toward him
+      float px = cx + sa * (R + 5), py = cy - ca * (R + 5);
+      { float q = ps + 3; tri({px + sa * q, py - ca * q}, {px + ca * q * 0.62f, py + sa * q * 0.62f}, {px - ca * q * 0.62f, py - sa * q * 0.62f}, C("#000000", 0.5f)); }
+      tri({px + sa * ps, py - ca * ps}, {px + ca * ps * 0.6f, py + sa * ps * 0.6f}, {px - ca * ps * 0.6f, py - sa * ps * 0.6f}, col);
+      if (spotted || fill > 0.5f) text("!", cx - 3, cy - R - 26, 15, col, SANS, 1);
     }
   }
 
@@ -1961,6 +1961,7 @@ void drawOptions(float W, float H) {
     text("Fixed: Esc pause, F2 screenshot, F3 stats, F11 fullscreen, mouse to aim and shoot", o.x + 186, o.y + 15, 10.5f, C("#8f877b"), SANS);
   } else {
     if (optSwitch(o, "Show the HUD", st.hudOn, "Hide or show everything on screen at once. H does the same in the game.")) { st.hudOn = !st.hudOn; dirty(); }
+    if (optSwitch(o, "Minimal HUD", st.minimalHud, "The top bar (clock, renown, stores) fades away while nothing in it changes, and comes back when it does, in the village or with a menu open.")) { st.minimalHud = !st.minimalHud; dirty(); }
     o.y += 8;
     text("ITEMS  ·  click to show or hide each one", o.x, o.y + 8, 10.5f, C("#b9a37a"), SANS);
     o.y += 24;
@@ -2029,6 +2030,7 @@ void drawTitle(float W, float H) {
   bool hasSave = !summary.empty();
   float x = std::max(48.0f, W * 0.08f), w = 380, y = H * 0.2f;
   text(HW_VERSION_FULL, 16, H - 16, 10, C("#a8a29e", 0.7f), SANS);  // build id for bug reports
+  text("Map: Supin valley, Uttarakhand. Data: \xC2\xA9 OpenStreetMap contributors (ODbL), ESA WorldCover 2021 (CC BY 4.0), Copernicus DEM GLO-30", 16, H - 30, 10, C("#a8a29e", 0.7f), SANS);   // v1.3.30 required attribution
   text("HIMALAYAN", x + 18, y, 54, C("#fbbf24"), SERIF, 0, 2.5f);
   text("WILDS", x + 18, y + 54, 54, C("#fef3c7"), SERIF, 0, 2.5f);
   y += 110;
@@ -2095,7 +2097,7 @@ void drawVictory(float W, float H) {
 std::string g_passGpu, g_passCpu;
 void drawStats(float W) {
   char b[256];
-  std::snprintf(b, sizeof b, "v" HW_VERSION "  |  %.0f fps  %.1f ms  |  CPU %.1f ms  GPU %.1f ms  |  scale %.0f%%  detail %.0f%%  budget %d  |  %d draws  %dk tris  |  RAM %.0f MB  %s %.0f MB", g_fs.fps, g_fs.ms, g_fs.cpuMs, g_fs.gpuMs, g_fs.renderScale * 100, forest::detailLevel() * 100, (g_budgetShadowCap < (1 << 30) ? 1 : 0) + (g_budgetLeafThin > 0.3f ? 1 : 0) + (g_budgetLeafThin > 0.5f ? 1 : 0), g_fs.drawCalls, g_fs.tris / 1000, g_fs.ramMB, g_fs.vramExact == 1 ? "VRAM" : g_fs.vramExact == 2 ? "VRAM (all apps)" : "VRAM (est.)", g_fs.gpuMB);
+  std::snprintf(b, sizeof b, "v" HW_VERSION "  |  %.0f fps  %.1f ms  |  CPU %.1f ms  GPU %.1f ms  |  scale %.0f%%  detail %.0f%%  budget %d  |  %d draws  %dk tris  |  RAM %.0f MB  %s %.0f MB", g_fs.fps, g_fs.ms, g_fs.cpuMs, g_fs.gpuMs, g_fs.renderScale * 100, forest::detailLevel() * 100, (g_budgetShadowCap < (1 << 30) ? 1 : 0) + (g_budgetLeafThin > 0.3f ? 1 : 0) + (g_budgetLeafThin > 0.5f ? 1 : 0) + (g_budgetLeafThin > 0.65f ? 1 : 0), g_fs.drawCalls, g_fs.tris / 1000, g_fs.ramMB, g_fs.vramExact == 1 ? "VRAM" : g_fs.vramExact == 2 ? "VRAM (all apps)" : "VRAM (est.)", g_fs.gpuMB);
   char r[200];
   { const Vec3& P = E.player.pos; std::snprintf(r, sizeof r, "X %.1f  Y %.1f  Z %.1f   |   %s", P.x, P.y, P.z, (const char*)glGetString(GL_RENDERER)); }
   float w = textWidth(b, 11, SANS) + 16;
@@ -2202,7 +2204,26 @@ static void drawInner(float, bool cursorFree) {
   if (playing && !cut) {
     bool b = g_block;
     g_block = b || modalOpen;
-    { float b = ui::scale(); ui::setScale(b * TOPBAR_K); drawTopBar(W / TOPBAR_K); ui::setScale(b); }
+    {
+      // v1.3.34 minimal HUD: the top bar (clock, renown, stores, tabs) shows when something in it changes, while a
+      // menu is open, or near the village centre; otherwise it fades out after a few seconds
+      static float shown = 8.0f, alpha = 1.0f;
+      static long long lastSig = -1;
+      long long sig = A.score * 31 + A.population;
+      for (auto& kv : A.inv) sig = sig * 1000003 + kv.second;
+      static double lastT = now();
+      float dt = (float)std::min(0.1, now() - lastT); lastT = now();
+      bool want = modalOpen || !g_settings.minimalHud || std::hypot(E.player.pos.x, E.player.pos.z) < 40.0f;
+      if (sig != lastSig) { lastSig = sig; shown = 6.0f; }
+      shown -= dt;
+      float tgt = (want || shown > 0) ? 1.0f : 0.0f;
+      alpha += (tgt - alpha) * std::min(1.0f, dt * (tgt > alpha ? 8.0f : 2.0f));
+      if (alpha > 0.01f) {
+        size_t mk = ui::vertMark();
+        float b = ui::scale(); ui::setScale(b * TOPBAR_K); drawTopBar(W / TOPBAR_K); ui::setScale(b);
+        if (alpha < 0.99f) ui::fadeFrom(mk, alpha);
+      }
+    }
     if (!modalOpen) drawNotification(W);
     if (!modalOpen && E.world.placing.empty()) if (const char* h = tutorial::hint()) {
       // tutorial hint: one short line above the health bar

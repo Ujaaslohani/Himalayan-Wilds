@@ -791,6 +791,31 @@ void updateResidents(float dt) {
       }
     }
   moveStep:
+    // v1.3.29: villagers step round each other (reciprocal velocity avoidance, the RVO/ORCA idea in a few lines): for
+    // each other walker within 3 m, find when the two would pass closest at their current velocities; if that is in
+    // the next 2.5 s and closer than shoulder room (0.75 m), both veer away from it, each taking half the turn and
+    // always to their own right so they don't mirror each other into the same side-step
+    if (r.speed > 0.15f) {
+      float vx = std::sin(r.yaw) * r.speed, vz = std::cos(r.yaw) * r.speed, ax = 0, az = 0;
+      for (auto& o : g_res) {
+        if (&o == &r) continue;
+        float dx = o.x - r.x, dz = o.z - r.z, d2 = dx * dx + dz * dz;
+        if (d2 > 9.0f || d2 < 1e-4f) continue;
+        float ovx = std::sin(o.yaw) * o.speed, ovz = std::cos(o.yaw) * o.speed;
+        float rvx = vx - ovx, rvz = vz - ovz, rv2 = rvx * rvx + rvz * rvz;
+        float tc = rv2 > 1e-4f ? (dx * rvx + dz * rvz) / rv2 : 0.0f;
+        if (tc <= 0 || tc > 2.5f) { if (d2 < 0.36f) { float d = std::sqrt(d2); ax -= dx / d * 0.6f; az -= dz / d * 0.6f; } continue; }
+        float cx = dx - rvx * tc, cz = dz - rvz * tc, cd = std::sqrt(cx * cx + cz * cz);
+        if (cd > 0.75f) continue;
+        float w = (1.0f - tc / 2.5f) * (0.75f - cd) / 0.75f;
+        float sx = cd > 1e-3f ? -cx / cd : vz, sz = cd > 1e-3f ? -cz / cd : -vx;   // away from the closest point (head-on: to the right)
+        ax += sx * w * 1.4f; az += sz * w * 1.4f;
+      }
+      if (ax * ax + az * az > 1e-4f) {
+        float want = std::atan2(vx / std::max(r.speed, 0.1f) + ax, vz / std::max(r.speed, 0.1f) + az);
+        r.yaw = turnToward(r.yaw, want, dt * 4.0f);
+      }
+    }
     // v1.3.22: look ahead and steer around what is in the way (huts, walls, racks, trees, rocks) instead of walking into
     // it and standing there. The probe 1 m ahead is tested against the same collision the walker obeys; if blocked, the
     // walker turns to the nearest free heading, keeping to one side so it follows the wall round its corner instead of
@@ -1166,6 +1191,13 @@ static void fillResidentsInner(bool shadow) {
     if (!useMh) T[v].add(base, r.tint);
     float look = r.speed < 0.1f ? std::sin(E.clock * 0.7f + r.id) * 0.5f : 0;
     if (r.lookT > 0) { float rel = std::atan2(r.lookX - r.x, r.lookZ - r.z) - r.yaw; while (rel > PI) rel -= TAU; while (rel < -PI) rel += TAU; look = clampf(rel, -1.0f, 1.0f); }
+    else {   // v1.3.29 head IK: a villager within 7 m who could see the player turns the head (and a little of the neck) to follow them
+      float dx = E.player.pos.x - r.x, dz = E.player.pos.z - r.z, d2 = dx * dx + dz * dz;
+      if (d2 < 49.0f && d2 > 0.25f) {
+        float rel = std::atan2(dx, dz) - r.yaw; while (rel > PI) rel -= TAU; while (rel < -PI) rel += TAU;
+        if (std::fabs(rel) < 1.9f) look = clampf(rel, -1.1f, 1.1f) * clampf((7.0f - std::sqrt(d2)) * 0.5f, 0.0f, 1.0f);
+      }
+    }
     // ease the head toward where they want to look, same pace as the story characters (no snapping)
     if (!shadow) r.headYaw += (look - r.headYaw) * std::min(1.0f, g_headDt * 4);
     look = r.headYaw;
@@ -1584,7 +1616,7 @@ void addLights() {
     float fl = 1.0f;  // steady light (flicker removed)
     (void)ph;
     if (size > 0) fx::glow(s.x, s.y, s.z, size * fl);
-    if (size > 0) fx::halo(s.x, s.y, s.z, size * 5.5f);  // the lamp lights the misty air around it
+    if (size > 0) fx::halo(s.x, s.y, s.z, size * 3.8f);  // the lamp lights the misty air around it
     if (poolR > 0 && hypot2(s.x - p.x, s.z - p.z) < 450) fx::pool(s.x, world::getTerrainHeight(s.x, s.z) + 0.06f, s.z, poolR * (0.94f + 0.06f * fl));
   };
   // lamps are lit at dusk and put out at dawn

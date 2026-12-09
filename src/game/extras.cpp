@@ -772,6 +772,12 @@ int banditStealthState() {
   for (auto& b : g_bandits) if (b.hp > 0 && b.alert) return 2;
   return 1;
 }
+// v1.3.28: the closest alerted bandit (the detection compass points at him once you are spotted)
+bool nearestAlertBandit(float px, float pz, float& x, float& z) {
+  float best = 1e9f; bool ok = false;
+  for (auto& b : g_bandits) if (b.hp > 0 && b.alert) { float d = hypot2(b.x - px, b.z - pz); if (d < best) { best = d; x = b.x; z = b.z; ok = true; } }
+  return ok;
+}
 int banditHeads(float* xyz, int maxN) {
   if (!g_banditOn) return 0;
   int n = 0;

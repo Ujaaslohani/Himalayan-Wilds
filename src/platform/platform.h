@@ -46,6 +46,7 @@ struct Settings {
   bool volFog = false;
   bool waterRefl = true;     // screen-space reflections on lakes and rivers (~0.8-1.2 ms when water is on screen)       // volumetric fog: drifting ground fog that catches sun and firelight; off by default   // volumetric light: full god rays (quarter-res, 48 samples) also in open ground; off by default
   bool hudOn = true;          // H: hide / show the whole HUD
+  bool minimalHud = true;     // v1.3.34: the top bar fades while nothing in it changes
   uint32_t hudHide = 0;       // per-element hide bits (HudItem)
   int binds[64] = {};         // physical key (GLFW code) for each rebindable action; 0 = default
   float drawDist() const { return fullMap ? 8.0f : drawDistance; }

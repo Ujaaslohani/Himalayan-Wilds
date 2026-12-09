@@ -192,7 +192,7 @@ Shader& object(VFmt fmt, InstMode inst, SeasonKind kind, int flags) {
     sh->set1i("u_ptexN", 9);
     sh->set1i("u_ptexW", 10);
     sh->set1i("u_shadowPrev", 11);
-    sh->set1i("u_envMap", 13); sh->set1i("u_horA", 14); sh->set1i("u_horB", 15); sh->set1i("u_detailMap", 16); sh->set1i("u_rockB", 17); sh->set1i("u_rockC", 18); sh->set1i("u_litter", 19); sh->set1i("u_ground", 20); sh->set1i("u_waterLv", 21); sh->set1i("u_rockD", 41); sh->set1i("u_groundH", 40); sh->set1f("u_pom", std::getenv("HW_NOPOM") ? 0.0f : 1.0f);
+    sh->set1i("u_envMap", 13); sh->set1i("u_horA", 14); sh->set1i("u_horB", 15); sh->set1i("u_detailMap", 16); sh->set1i("u_rockB", 17); sh->set1i("u_rockC", 18); sh->set1i("u_litter", 19); sh->set1i("u_ground", 20); sh->set1i("u_waterLv", 21); sh->set1i("u_rockD", 41); sh->set1i("u_groundH", 40); sh->set1i("u_shadowRaw", 42); sh->set1f("u_pom", std::getenv("HW_NOPOM") ? 0.0f : 1.0f);
     s = sh.get();
     g_objects[key] = std::move(sh);
   } else s = it->second.get();
@@ -246,7 +246,7 @@ Shader& program(const std::string& name, const char* vs, const char* fs, const s
   sh->set1i("u_ptexN", 9);
   sh->set1i("u_ptexW", 10);
   sh->set1i("u_shadowPrev", 11);
-  sh->set1i("u_envMap", 13); sh->set1i("u_horA", 14); sh->set1i("u_horB", 15); sh->set1i("u_detailMap", 16); sh->set1i("u_rockB", 17); sh->set1i("u_rockC", 18); sh->set1i("u_litter", 19); sh->set1i("u_ground", 20); sh->set1i("u_waterLv", 21); sh->set1i("u_rockD", 41); sh->set1i("u_groundH", 40); sh->set1f("u_pom", std::getenv("HW_NOPOM") ? 0.0f : 1.0f);
+  sh->set1i("u_envMap", 13); sh->set1i("u_horA", 14); sh->set1i("u_horB", 15); sh->set1i("u_detailMap", 16); sh->set1i("u_rockB", 17); sh->set1i("u_rockC", 18); sh->set1i("u_litter", 19); sh->set1i("u_ground", 20); sh->set1i("u_waterLv", 21); sh->set1i("u_rockD", 41); sh->set1i("u_groundH", 40); sh->set1i("u_shadowRaw", 42); sh->set1f("u_pom", std::getenv("HW_NOPOM") ? 0.0f : 1.0f);
   Shader& r = *sh;
   g_programs[name] = std::move(sh);
   return r;
@@ -569,7 +569,7 @@ static void ptexEnsure() {
       struct L { const char* f; float k; };
       const int NL = 14;
       const L layers[NL] = {{"textures/ground_forest.jpg", 1.0f}, {"textures/ground_mud.jpg", 0.95f}, {"textures/ground_trail.jpg", 0.85f},
-                            {"textures/ground_dirt.jpg", 0.68f}, {"textures/ground_scree.jpg", 1.0f}, {"textures/litter.jpg", 1.0f},
+                            {"textures/ground_dirt.jpg", 0.68f}, {"textures/ground_scree.jpg", 1.0f}, {"textures/ground_leaves.jpg", 1.0f},   // v1.3.42: layer 5 = Poly Haven forest_leaves_02 (CC0)
                             {"textures/ground_moss.jpg", 1.0f}, {"textures/ground_grass_lush.jpg", 1.0f}, {"textures/ground_grass_dry.jpg", 1.0f},
                             {"textures/ground_grass_meadow.jpg", 1.0f}, {"textures/ground_gravel.jpg", 1.0f}, {"textures/ground_alpine.jpg", 1.0f},
                             {"textures/ground_snow.jpg", 1.0f}, {"textures/ground_snowpatch.jpg", 1.0f}};
@@ -723,6 +723,21 @@ void bindShadow() {
   glBindTexture(GL_TEXTURE_2D_ARRAY, g_groundH);
   glActiveTexture(GL_TEXTURE7);
   glBindTexture(GL_TEXTURE_2D, g_shadowTex);
+  // v1.3.29: the same shadow map read raw (depths, no comparison) on unit 42 for the soft-shadow blocker search
+  {
+    static GLuint rawSampler = 0;
+    if (!rawSampler) {
+      glGenSamplers(1, &rawSampler);
+      glSamplerParameteri(rawSampler, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+      glSamplerParameteri(rawSampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glSamplerParameteri(rawSampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glSamplerParameteri(rawSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glSamplerParameteri(rawSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glActiveTexture(GL_TEXTURE0 + 42);
+    glBindTexture(GL_TEXTURE_2D, g_shadowTex);
+    glBindSampler(42, rawSampler);
+  }
   glActiveTexture(GL_TEXTURE0);
   envmap::bind();
 }

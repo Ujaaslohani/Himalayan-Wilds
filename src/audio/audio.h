@@ -36,6 +36,7 @@ void arrowHitBody();  // you are struck: thud into cloth and a short breathy gru
 void arrowThunk(float gain, float pan, bool wood);  // hitting a trunk (wood) or the ground
 void powerupChime();
 bool playClip(const char* name, float gain, float pan, double delay = 0);
+bool playClipDry(const char* name, float gain, float pan, double delay = 0);   // v1.3.35: bypasses the reverb
 bool playClipRate(const char* name, float gain, float pan, double delay, float rate);   // recorded one-shot by name (false if none)
 void foliageRustle(float gain);
 void animalVoice(int sp, int call, float gain, float pan, float rate = 1.0f, float delay = 0.0f);

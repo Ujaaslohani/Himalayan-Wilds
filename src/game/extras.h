@@ -37,7 +37,8 @@ bool banditsActive();
 bool banditCamp(float& x, float& z);
 int banditLevel();
 int banditHeads(float* xyz, int maxN);
-int banditStealthState();   // v1.3.25: 0 no camp near, 1 near (unseen / being noticed), 2 spotted
+int banditStealthState();
+bool nearestAlertBandit(float px, float pz, float& x, float& z);   // v1.3.28   // v1.3.25: 0 no camp near, 1 near (unseen / being noticed), 2 spotted
 float banditAwareness(float& x, float& z);  // 0..1: how close the most watchful bandit is to spotting you, and where he is  // living bandits: world position just above each head
 void debugBandits(float x, float z, int level);
 void debugTrophies();  // selftest: one of every trophy mounted  // selftest: put a camp of the given level here  // 1..6 (difficulty of the current / last camp)

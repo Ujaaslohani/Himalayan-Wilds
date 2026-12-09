@@ -1,3 +1,4 @@
+#include "../world/terrain.h"
 #include <unordered_map>
 #include "../game/engine.h"
 #include "mhuman.h"
@@ -545,10 +546,53 @@ void begin(bool shadow) {
   glDisable(GL_CULL_FACE);  // open garments are seen from inside too
 }
 
+// v1.3.34 slope posture: walking uphill the body leans into the hill and the knees lift; downhill it leans back
+// and the knees soften; standing across a slope the weight drops onto the downhill leg. Only near (4 samples).
+static Pose slopePose(const Mat4& base, const Pose& pose, float dist) {
+  if (dist >= 40 || pose.sit > 0.05f || pose.squat > 0.05f) return pose;
+  float bx = base.m[12], by = base.m[13], bz = base.m[14];
+  float fx = base.m[8], fz = base.m[10], fl = std::sqrt(fx * fx + fz * fz);
+  float h0 = world::getTerrainHeight(bx, bz);
+  if (fl < 1e-4f || std::fabs(by - h0) > 0.35f) return pose;   // on a floor, a bridge, a roof
+  fx /= fl; fz /= fl;
+  const float L = 0.7f;
+  float g = (world::getTerrainHeight(bx + fx * L, bz + fz * L) - world::getTerrainHeight(bx - fx * L, bz - fz * L)) / (2 * L);
+  float sd = (world::getTerrainHeight(bx + fz * L, bz - fx * L) - world::getTerrainHeight(bx - fz * L, bz + fx * L)) / (2 * L);
+  g = std::max(-0.7f, std::min(0.7f, g)); sd = std::max(-0.7f, std::min(0.7f, sd));
+  if (std::fabs(g) + std::fabs(sd) < 0.04f) return pose;
+  Pose sp = pose;
+  float mv = 0.35f + 0.65f * std::min(1.0f, pose.walk);
+  sp.lean += g * (g > 0 ? 0.42f : 0.3f) * mv;
+  sp.knee += std::fabs(g) * 0.22f * mv;
+  sp.headPitch -= g * 0.15f;                      // eyes stay on the path ahead
+  sp.shift = std::max(-1.0f, std::min(1.0f, sp.shift + sd * 0.9f * (1.0f - 0.6f * std::min(1.0f, pose.walk))));
+  return sp;
+}
+static float camDist(const Mat4& base) { return hypot2(base.m[12] - render::cam.pos.x, base.m[14] - render::cam.pos.z); }
 void draw(const Mat4& base, const Look& look, const Pose& pose, float dist, bool shadow) {
   if (!g_ok || !g_cur) return;
+  // v1.3.29 animation LOD (the saving vertex-animation textures give): beyond 30 m the stride is snapped to 12 key
+  // frames per cycle and fine controls (breath, head turn, shrug) are dropped, so distant walkers share one baked set
+  // of bone matrices per frame (cached); beyond 45 m they cast no shadow (a few pixels, lost in the cascade anyway).
+  if (shadow && dist > 45) return;
+  Pose pose2 = slopePose(base, pose, dist);
   Mat4 D[NJ_MAX], B[NJ_MAX];
-  evaluate(pose, D);
+  if (dist > 30) {
+    Pose q = pose2;
+    const float FR = TAU / 12;
+    q.walkPhase = std::round(q.walkPhase / FR) * FR;
+    q.walk = std::round(q.walk * 4) / 4; q.speed = std::round(q.speed * 4) / 4;
+    q.breath = q.breathK = q.shrug = 0;   // head turn kept: the stylised head follows the full pose
+    q.armSwing = std::round(q.armSwing * 4) / 4;
+    struct Ent { Pose p; Mat4 D[NJ_MAX]; };
+    static std::vector<Ent> cache;
+    static int cacheFrame = -1;
+    if (cacheFrame != render::frameNo) { cache.clear(); cacheFrame = render::frameNo; }
+    const Ent* hit = nullptr;
+    for (auto& e : cache) if (!std::memcmp(&e.p, &q, sizeof q)) { hit = &e; break; }
+    if (!hit && cache.size() < 64) { cache.push_back({q, {}}); evaluate(q, cache.back().D); hit = &cache.back(); }
+    if (hit) std::memcpy(D, hit->D, sizeof(Mat4) * g_nJ); else evaluate(q, D);
+  } else evaluate(pose2, D);
   for (int j = 0; j < g_nJ; j++) B[j] = base * D[j];
   glUniformMatrix4fv(g_cur->loc("u_bones"), g_nJ, GL_FALSE, B[0].m);
   int k = (int)look.kind;
@@ -591,7 +635,8 @@ void draw(const Mat4& base, const Look& look, const Pose& pose, float dist, bool
   glBindVertexArray(0);
 }
 
-Mat4 headFrame(const Mat4& base, const Pose& pose) {
+Mat4 headFrame(const Mat4& base, const Pose& pose0) {
+  Pose pose = slopePose(base, pose0, camDist(base));
   if (!g_ok) return base;
   Mat4 D[NJ_MAX];
   evaluate(pose, D);
@@ -601,7 +646,8 @@ Mat4 headFrame(const Mat4& base, const Pose& pose) {
   return base * D[j] * Mat4::translate(o) * Mat4::scale({HEAD_SCALE, HEAD_SCALE, HEAD_SCALE});
 }
 
-Vec3 jointWorld(const Mat4& base, const Pose& pose, const char* joint) {
+Vec3 jointWorld(const Mat4& base, const Pose& pose0, const char* joint) {
+  Pose pose = slopePose(base, pose0, camDist(base));
   if (!g_ok) return base.transformPoint({0, 1, 0});
   Mat4 D[NJ_MAX];
   evaluate(pose, D);

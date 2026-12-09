@@ -166,7 +166,7 @@ void build() {
       float h = gridH(x, z);
       uint8_t sf = SURF_GRASS;
       if (world::waterHeightAt(x, z) > h + 0.05f) sf = SURF_WATER;
-      else if (world::pathMask(x, z) > 0.4f || h > 60 || world::slopeAt(x, z) > 0.75f) sf = SURF_STONE;
+      else if (world::pathMask(x, z) > 0.4f || (h > 60 && !world::realMap()) || world::slopeAt(x, z) > 0.75f) sf = SURF_STONE;
       else {
         float e1 = vnoiseCPU(x * 0.05f + 11.0f, z * 0.05f + 11.0f) * 0.6f + vnoiseCPU(x * 0.27f + 2.0f, z * 0.27f + 2.0f) * 0.4f;
         if (e1 > 0.66f) sf = SURF_EARTH;

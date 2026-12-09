@@ -784,6 +784,7 @@ void drawWorld(float dt, bool viewModel) {
   PROF(terrain_render::draw());
   PROF(secrets::drawCave());
   PROF(sky::drawSky());
+  PROF(terrain_render::drawFar());
   PROF(reflCapture());
   PROF(water::draw());
   PROF(forest::drawBlobs());
@@ -1386,10 +1387,62 @@ int main(int argc, char** argv) {
       g.push_back({0, "bst1", [=] { E.player.hp = 1e6f; float bx, bz; extras::banditCamp(bx, bz); look(bx + 6, bz + 6, std::atan2(6.0f, 6.0f), -0.05f)(); }});
       g.push_back({0, "bst2", [=] { E.player.hp = 1e6f; }});
       g.push_back({0, "vnight", [=] { restoreSeason(2, 3, 21.5f); forest::seasonJumped(); E.time = 21.5f; E.cutscene.dur = 0; look(6.0f, 5.7f, 3.4f, -0.12f)(); player::syncFeet(); }});   // v1.3.27 lamp haze / wet reflections
+      g.push_back({0, "vnight2", [=] { E.time = 21.5f; look(6.0f, 5.7f, 3.4f, -0.12f)(); player::syncFeet(); }});
       for (int wi = 0; wi < 15; wi++)   // v1.3.15: walk back from the player's jalapeno (98.5, 33.9) in 0.5 m steps
         g.push_back({0, "uwalk" + std::to_string(wi), [=] { if (wi == 0) { if (const char* ur = std::getenv("HW_UNDERR")) { g_settings.undergrowthRadius = (float)std::atof(ur); forest::markDirty(); } restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; }
           float d = 1.0f + 0.5f * wi; look(98.5f, 33.9f - d, 3.14159265f, -0.25f)(); player::syncFeet(); forest::dbgSlot("Jalapeno.glb", 98.5f, 33.9f); }});
       g.push_back({0, "uplantq2", [=] { restoreSeason(3, 6, 14.4f); forest::seasonJumped(); E.time = 14.4f; E.cutscene.dur = 0; look(96.7f, 31.8f, 0.0f, -0.3f)(); player::syncFeet(); }});
+      // v1.3.29 shots: footprints in snow (a 9 m walk stamped through the trail map), far TerraKit ridges, a village crowd
+      // v1.3.30 real map: aerial views (photo-mode camera placed high) and ground views
+      auto air = [=](float x, float y, float z, float yaw, float pitch) { return [=] { E.photo = false; E.player.pos = {x, y, z}; E.player.velY = 0; E.player.yaw = yaw; E.player.pitch = pitch; E.photo = true; E.photoStart = true; }; };
+      g.push_back({0, "rmair1", [=] { restoreSeason(1, 3, 10.0f); forest::seasonJumped(); E.time = 10.0f; E.cutscene.dur = 0; air(300, 260, 420, 0.75f, -0.42f)(); }});
+      g.push_back({0, "rmair2", [=] { air(-420, 230, 380, -0.9f, -0.4f)(); }});
+      g.push_back({0, "rmair3", [=] { air(0, 160, 0, 3.14159f, -0.3f)(); }});
+      g.push_back({0, "rmvillage", [=] { E.photo = false; look(0, 30, 0.0f, -0.05f)(); player::syncFeet(); }});
+      g.push_back({0, "rmsteepA", [=] { E.photo = false; look(-119.4f, -677.2f, 0.0f, -0.35f)(); player::syncFeet(); }});   // v1.3.39: steep stream streaks
+      g.push_back({0, "rmsteepC", [=] { E.photo = false; E.clock = 9000.0f; look(-119.4f, -677.2f, 3.14f, -0.35f)(); player::syncFeet(); }});   // long-session clock
+      g.push_back({0, "rmsteepB", [=] { E.photo = false; look(-119.4f, -677.2f, 3.14f, -0.35f)(); player::syncFeet(); }});
+      g.push_back({0, "rmedge", [=] { E.photo = false; look(805.0f, 0.0f, -1.5708f, 0.0f)(); player::syncFeet(); }});
+      g.push_back({0, "rmtreeL", [=] { E.photo = false; restoreSeason(2, 2, 13.0f); forest::seasonJumped(); E.time = 13.0f; look(141.6f, -792.0f + 7.0f, 0.0f, 0.5f)(); player::syncFeet(); }});
+      g.push_back({0, "rmtreeM", [=] { E.photo = false; restoreSeason(2, 2, 13.0f); forest::seasonJumped(); E.time = 13.0f; look(141.6f, -792.0f - 7.0f, 3.1416f, 0.5f)(); player::syncFeet(); }});
+      g.push_back({0, "stairA", [=] { E.photo = false; restoreSeason(0, 1, 11.0f); forest::seasonJumped(); E.time = 11.0f; look(-577.0f, -279.6f, 0.0f, -0.1f)(); player::syncFeet(); }});
+      g.push_back({0, "stairB", [=] { E.photo = false; restoreSeason(0, 1, 11.0f); forest::seasonJumped(); E.time = 11.0f; look(-577.0f, -279.6f, 3.1416f, -0.1f)(); player::syncFeet(); }});
+      g.push_back({0, "gtA", [=] { E.photo = false; restoreSeason(0, 1, 11.0f); forest::seasonJumped(); E.time = 11.0f; look(-577.0f, -279.6f, 0.0f, -0.55f)(); player::syncFeet(); }});
+      g.push_back({0, "gtB", [=] { E.photo = false; restoreSeason(0, 1, 11.0f); forest::seasonJumped(); E.time = 11.0f; look(141.6f, -785.0f, 0.0f, -0.6f)(); player::syncFeet(); }});
+      g.push_back({0, "grA", [=] { E.photo = false; restoreSeason(0, 1, 11.0f); forest::seasonJumped(); E.time = 11.0f; look(141.6f, -785.0f, 0.0f, -0.28f)(); player::syncFeet(); }});
+      g.push_back({0, "grB", [=] { E.photo = false; restoreSeason(0, 1, 11.0f); forest::seasonJumped(); E.time = 11.0f; look(141.6f, -785.0f, 0.0f, -0.95f)(); player::syncFeet(); }});
+      for (int ri = 0; ri < 3; ri++) {
+        static const float RC[3][2] = {{140.f, -780.f}, {-300.f, 120.f}, {520.f, 10.f}};
+        g.push_back({0, std::string("rk") + char('A' + ri), [=] { E.photo = false; g_settings.undergrowthRadius = 0; forest::markDirty(); restoreSeason(0, 1, 11.0f); forest::seasonJumped(); E.time = 11.0f;
+          float rx = RC[ri][0], rz = RC[ri][1], rs = 1; forest::nearestRock(RC[ri][0], RC[ri][1], rx, rz, rs); float x = rx - 1.2f * rs - 1.5f, z = rz - 1.0f * rs - 1.0f; look(x, z, std::atan2(-(rx - x), -(rz - z)), -0.35f)(); player::syncFeet(); }});
+      }
+      g.push_back({0, "rmtreeup2", [=] { E.photo = false; restoreSeason(2, 2, 13.0f); forest::seasonJumped(); E.time = 13.0f;   // v1.3.39: look up at the nearest tree from 6 m
+        float bx = 148.6f, bz = -790.0f, bd = 1e9f, tx = bx, tz = bz;
+        for (float dx = -60; dx <= 60; dx += 1.0f) for (float dz = -60; dz <= 60; dz += 1.0f) {
+          float x = bx + dx, z = bz + dz, gy = world::getTerrainHeight(x, z);
+          if (forest::treeTrunkAt(x, gy + 1.5f, z) && std::hypot(dx, dz) < bd) { bd = std::hypot(dx, dz); tx = x; tz = z; } }
+        std::printf("TREE at %.1f %.1f\n", tx, tz); std::fflush(stdout);
+        look(tx, tz - 6.0f, 3.1416f, 0.85f)(); player::syncFeet(); }});
+      g.push_back({0, "rmtreeup", [=] { E.photo = false; restoreSeason(2, 2, 13.0f); forest::seasonJumped(); E.time = 13.0f; look(148.6f, -823.5f, 0.0f, 1.15f)(); player::syncFeet(); }});   // v1.3.39: tree branches seen from below (autumn)
+      g.push_back({0, "rmbend", [=] { E.photo = false; look(430.4f, -350.7f, 0.785f, -0.3f)(); player::syncFeet(); }});   // v1.3.36: river bend (streak fan)
+      g.push_back({0, "rmriver", [=] { E.photo = false; look(world::BRIDGE_SITE[0] + 25, world::BRIDGE_SITE[1] + 18, 2.2f, -0.12f)(); player::syncFeet(); }});
+      g.push_back({0, "rmtrail", [=] { E.photo = false; const auto& R = world::ROADS[world::ROADS.size() > 6 ? 6 : 0].pts; auto p = R[R.size() / 2], q = R[R.size() / 2 + 3]; look(p[0], p[1], std::atan2(-(q[0] - p[0]), -(q[1] - p[1])), -0.08f)(); player::syncFeet(); }});
+      // v1.3.31: summit view (the fps worst case), a cliff band, a stream, a shepherds' camp, the falls
+      g.push_back({0, "rmsummit", [=] { E.photo = false; restoreSeason(1, 4, 15.0f); forest::seasonJumped(); E.time = 15.0f; const Shrine& sh = world::SHRINES[world::SHRINES.size() > 4 ? 4 : 0]; float d = std::sqrt(sh.x * sh.x + sh.z * sh.z); look(sh.x - sh.x / d * 14, sh.z - sh.z / d * 14, std::atan2(sh.x, sh.z), -0.12f)(); player::syncFeet(); }});
+      g.push_back({0, "rmcliff", [=] { E.photo = false; restoreSeason(1, 3, 10.0f); forest::seasonJumped(); E.time = 10.0f; float bx = 0, bz = 0, bs = 0; for (int i = 0; i < 4000; i++) { float x = -600 + (i % 64) * 19.0f, z = -600 + (i / 64) * 19.0f; float sl = world::localSlope(x, z); if (sl > bs && sl < 2.0f && world::pathDistance(x, z) > 40 && world::nearRoute(x, z) > 70 && std::hypot(x, z) > 300) { bs = sl; bx = x; bz = z; } } float yx = bx + 30, yz = bz + 30; for (int k = 0; k < 16; k++) { float a = k * 0.3927f; float x = bx + std::cos(a) * 32, z = bz + std::sin(a) * 32; if (world::getTerrainHeight(x, z) < world::getTerrainHeight(yx, yz)) { yx = x; yz = z; } } look(yx, yz, std::atan2(-(bx - yx), -(bz - yz)), 0.15f)(); player::syncFeet(); }});
+      g.push_back({0, "rmstream", [=] { E.photo = false; if (!world::STREAMS.empty()) { const auto& S = world::STREAMS[0]; size_t i = S.pts.size() / 2; float x = S.pts[i][0] + 7, z = S.pts[i][1] + 5; look(x, z, std::atan2(-(S.pts[i][0] - x), -(S.pts[i][1] - z)), -0.25f)(); player::syncFeet(); } }});
+      g.push_back({0, "rmthach", [=] { E.photo = false; for (auto& q : world::POIS) if (q.kind == "thach") { look(q.x + 16, q.z + 12, std::atan2(16.0f, 12.0f), -0.08f)(); player::syncFeet(); break; } }});
+      g.push_back({0, "rmfalls", [=] { E.photo = false; auto& hd = world::RIVER.head; float x = hd[0] - world::FALL_DIR[0] * 45, z = hd[1] - world::FALL_DIR[1] * 45; look(x, z, std::atan2(-world::FALL_DIR[0], -world::FALL_DIR[1]), 0.05f)(); player::syncFeet(); }});
+      g.push_back({0, "rmtemple", [=] { E.photo = false; restoreSeason(1, 3, 11.0f); forest::seasonJumped(); E.time = 11.0f; const Shrine& sh = world::SHRINES[1]; look(sh.x + 2, sh.z + 18, 0.1f, -0.2f)(); player::syncFeet(); }});
+      g.push_back({0, "rmstreamroad", [=] { E.photo = false; for (auto& S : world::STREAMS) for (size_t i = 0; i < S.pts.size(); i++) if (world::pathMask(S.pts[i][0], S.pts[i][1]) > 0.3f) { size_t j = i > 8 ? i - 8 : 0; float x = S.pts[j][0] + 3, z = S.pts[j][1] + 3; look(x, z, std::atan2(-(S.pts[i][0] - x), -(S.pts[i][1] - z)), -0.25f)(); player::syncFeet(); return; } }});
+      g.push_back({0, "rmdusk", [=] { E.photo = false; restoreSeason(0, 4, 19.4f); forest::seasonJumped(); E.time = 19.4f; look(0, 30, -1.57f, 0.02f)(); player::syncFeet(); }});
+      g.push_back({0, "rmlamps", [=] { E.photo = false; restoreSeason(0, 5, 23.0f); forest::seasonJumped(); E.time = 23.0f; look(14, 3, 0.4f, 0.0f)(); player::syncFeet(); }});
+      g.push_back({0, "v29trail", [=] { restoreSeason(3, 2, 11.0f); forest::seasonJumped(); E.time = 11.0f; E.cutscene.dur = 0;
+        for (int k = 0; k <= 60; k++) { float t = k * 0.15f; terrain_render::updateTrail(-30.0f + std::sin(t * 0.25f) * 0.8f, 50.0f + t, 0.0f, 0.016f, true, 0.0f); }
+        look(-30.3f, 61.5f, 0.05f, -0.6f)(); player::syncFeet(); terrain_render::rebakeNow(); }});
+      g.push_back({0, "v29trail2", [=] { look(-30.3f, 61.5f, 0.05f, -0.6f)(); player::syncFeet(); }});
+      g.push_back({0, "v29mtn", [=] { restoreSeason(2, 3, 16.5f); forest::seasonJumped(); E.time = 16.5f; E.cutscene.dur = 0; look(-30, 50, 0.6f, 0.06f)(); player::syncFeet(); }});
+      g.push_back({0, "v29crowd", [=] { restoreSeason(2, 3, 10.0f); forest::seasonJumped(); E.time = 10.0f; E.cutscene.dur = 0; look(6.0f, 5.7f, 3.4f, -0.18f)(); player::syncFeet(); }});
       g.push_back({0, "uvillage_night", [=] { restoreSeason(3, 6, 17.7f); forest::seasonJumped(); E.time = 17.7f; E.cutscene.dur = 0; look(6.0f, 5.7f, 3.4f, -0.35f)(); player::syncFeet(); }});
       g.push_back({0, "usertree", [=] { restoreSeason(2, 5, 7.0f); forest::seasonJumped(); E.time = 7.0f; E.cutscene.dur = 0; look(-376.9f, -402.6f, 1.5708f, 0.5f)(); player::syncFeet(); std::vector<float> nt; forest::nearTrees(-376.9f, -402.6f, 15, nt, 50); std::printf("usertree: %d trees within 15 m\n", (int)(nt.size() / 4)); }});
       g.push_back({0, "treeup", [=] { restoreSeason(2, 5, 7.0f); forest::seasonJumped(); E.time = 7.0f; E.cutscene.dur = 0; look(68.6f, -39.1f, 3.6f, 0.75f)(); player::syncFeet(); }});
@@ -1587,6 +1640,7 @@ int main(int argc, char** argv) {
     float simDt = ((A.menuOpen || E.photo) && E.playing && !test) ? 0.0f : dt;
     PROF(player::update(simDt));
     forest::updatePlantPush(E.player.pos.x, E.player.pos.z, (float)simDt, E.playing);   // v1.3.22
+    terrain_render::updateTrail(E.player.pos.x, E.player.pos.z, E.player.yaw, (float)simDt, E.player.onGround, sky::rainAmount());   // v1.3.29 (snowfall fills prints faster)
     PROF(app::update(simDt));
     updateWind(simDt);
     updateSeason(E.time);
@@ -2242,20 +2296,29 @@ void main(){
         batT += (float)statT;
         if (batT > 5.0f) { batT = 0; bool nb = onBattery(); if (nb && !bat) std::printf("power: on battery: GPU budget starts at level 2\n"); bat = nb; }
         const int minLevel = bat ? 2 : 0;
-        if ((settled || bat) && atFloor && gpuEff > budget * 0.9f) bOver += (float)statT, bUnder = 0;
-        else if (gpuEff < budget * 0.65f) bUnder += (float)statT, bOver = 0;
-        else bOver = bUnder = 0;
+        // v1.3.32: fast down, slow up. A hot laptop GPU clocks down (thermal throttling) and the same view then costs
+        // twice the time. Before, a few cheap seconds (a menu, the map, the sky) stepped quality back up after 6 s and the
+        // next forest view ran at 14 fps for ~15 s while it worked its way down again. Now: steps up a level after 1 s
+        // over budget (at once when far over), and only steps back after 20 s comfortably under, never within 45 s of
+        // the last step up, and never on the strength of a menu or map screen.
+        static float sinceUp = 999;
+        sinceUp += (float)statT;
+        const bool calm = !A.menuOpen && A.tab == Tab::None && !E.photo;
+        if ((settled || bat) && (atFloor || gpuEff > budget * 1.6f) && gpuEff > budget * 0.9f) bOver += (float)statT, bUnder = 0;
+        else if (calm && gpuEff < budget * 0.5f) bUnder += (float)statT, bOver = 0;
+        else if (gpuEff > budget * 0.65f) bOver = bUnder = 0;
         if (bLevel < minLevel) bLevel = minLevel;
-        if (bOver >= 2.0f && bLevel < 3) { bLevel++; bOver = 0; }
-        else if (bUnder >= 6.0f && bLevel > minLevel) { bLevel--; bUnder = 0; }
+        if ((bOver >= 1.0f || (bOver > 0 && gpuEff > budget * 2.0f)) && bLevel < 4) { bLevel++; bOver = 0; sinceUp = 0; }
+        else if (bUnder >= 20.0f && sinceUp > 45.0f && bLevel > minLevel) { bLevel--; bUnder = 0; }
         // v1.3.21: shadow steps are relative to the player's own setting (a fixed 1024 cap did nothing at shadow_size 1024)
         const int shS = g_settings.shadowSize;
         g_budgetShadowCap = bLevel >= 3 ? std::max(512, shS / 2) : bLevel >= 1 ? std::max(512, shS * 3 / 4 / 128 * 128) : (1 << 30);
         // v1.3.21: level 2+: the dense 26-blade grass hands over to the 12-blade clumps at 5 m instead of 8 m (same grass
         // distance and coverage, ~7x cheaper per square metre in that 5-8 m band)
         g_budgetGrassNear = bLevel >= 2 ? 5.0f : 8.0f;
-        g_budgetLeafThin = bLevel >= 3 ? 0.6f : bLevel >= 2 ? 0.35f : 0.0f;
-        float impK = bLevel >= 3 ? 0.65f : bLevel >= 2 ? 0.8f : 1.0f;   // v1.3.20: trees turn to pictures sooner (never grass/plants)
+        g_budgetLeafThin = bLevel >= 4 ? 0.7f : bLevel >= 3 ? 0.6f : bLevel >= 2 ? 0.35f : 0.0f;
+        // v1.3.32 level 4 (hot GPU in deep forest): 3-D trees hand over to pictures at half the distance
+        float impK = bLevel >= 4 ? 0.5f : bLevel >= 3 ? 0.65f : bLevel >= 2 ? 0.8f : 1.0f;   // v1.3.20: trees turn to pictures sooner (never grass/plants)
         if (impK != g_budgetImpK) { g_budgetImpK = impK; forest::markDirty(); }
       }
       if (g_settings.adaptiveQuality && !test && E.playing) {
@@ -2263,9 +2326,11 @@ void main(){
         if (g_settings.eco) budget *= 0.5f;
         // only the GPU's own time decides: a low fps from vsync misses, driver stalls or the CPU no longer
         // makes the picture blurrier (it used to drop render scale to ~68% on frames the GPU finished in 8 ms)
-        if (settled && gpuEff > budget * 0.85f) slowT += (float)statT, fastT = 0;
-        else if (gpuEff < budget * 0.6f) fastT += (float)statT, slowT = 0;
-        else slowT = fastT = 0;
+        // v1.3.32: same rule as the budget levels: drop fast, recover slowly, menus and the map don't count as headroom
+        const bool calmR = !A.menuOpen && A.tab == Tab::None && !E.photo;
+        if (settled && gpuEff > budget * 0.85f) slowT += (float)statT * (gpuEff > budget * 1.5f ? 3.0f : 1.5f), fastT = 0;
+        else if (calmR && gpuEff < budget * 0.5f) fastT += (float)statT * 0.35f, slowT = 0;
+        else if (gpuEff > budget * 0.6f) slowT = fastT = 0;
         bool gpuBound = fs.gpuMs > fs.cpuMs * 1.2f;
         // v1.0.1: resolution gives way first (down to a 480p-tall view, never lower) so the foliage itself is never cut
         float floorS = std::min(baseScale(), std::max(0.4f, 480.0f / std::max(1, platform::height())));
@@ -2281,7 +2346,7 @@ void main(){
           forest::markDirty();
           slowT = 0;
         } else if (fastT > 3 && renderScale < baseScale()) {
-          renderScale = std::min(baseScale(), renderScale + 0.1f);
+          renderScale = std::min(baseScale(), renderScale + 0.05f);
           fastT = 0;
         } else if (fastT > 8 && g_settings.undergrowthRadius < baseUnder) {
           g_settings.undergrowthRadius = std::min(baseUnder, g_settings.undergrowthRadius * 1.08f);

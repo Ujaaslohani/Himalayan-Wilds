@@ -11,5 +11,7 @@ GLuint bakeTexture();
 GLuint colorTexture();
 const char* groundCommon();
 int patchCount();
-void rebakeNow();   // finish the next season ground re-bake at once (test shots)
+void rebakeNow();
+void drawFar();   // v1.3.31 the far ring, after the sky
+void updateTrail(float px, float pz, float yaw, float dt, bool onGround, float snowFall);   // v1.3.29 footprints   // finish the next season ground re-bake at once (test shots)
 }

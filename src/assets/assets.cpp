@@ -2072,7 +2072,7 @@ std::vector<uint8_t> loadImageRGBA(const std::string& rel, int& w, int& h) {
   return out;
 }
 
-std::vector<std::string> procOverrides() { return {"Bush.glb", "Bush with Flowers.glb", "Rock Medium.glb", "Rock Slab.glb", "Rock Jagged.glb", "Rock Boulder.glb", "Stump.glb", "Stump Broken.glb", "Log Fallen.glb", "Fern.glb", "Flower Group.glb", "Flower Group-LqTljN6Wg2.glb", "Lupin.glb", "Flower Single.glb", "Flower Petal.glb", "Flower Petal-LqvxG9OBOU.glb", "Flower Petal-eVE0j49ux9.glb", "Flower Petal-niuBUEJdvM.glb", "Flower Petal-tzG4JcqYWs.glb"}; }
+std::vector<std::string> procOverrides() { return {"Bush.glb", "Bush with Flowers.glb", "Rock Medium.glb", "Rock Slab.glb", "Rock Jagged.glb", "Rock Boulder.glb", "Rock Moss A.glb", "Rock Moss B.glb", "Stump.glb", "Stump Broken.glb", "Log Fallen.glb", "Fern.glb", "Flower Group.glb", "Flower Group-LqTljN6Wg2.glb", "Lupin.glb", "Flower Single.glb", "Flower Petal.glb", "Flower Petal-LqvxG9OBOU.glb", "Flower Petal-eVE0j49ux9.glb", "Flower Petal-niuBUEJdvM.glb", "Flower Petal-tzG4JcqYWs.glb"}; }
 std::vector<std::string> procTreeFiles() { return {"ptree:oak", "ptree:maple", "ptree:birch", "ptree:Pine-cedar", "ptree:rhodo", "ptree:oak-tall", "ptree:Pine-cedar-tall", "ptree:maple-tall",
     "ptree:oak-v2", "ptree:maple-v2", "ptree:birch-v2", "ptree:Pine-cedar-v2", "ptree:oak-tall-v2", "ptree:maple-tall-v2"}; }   // v0.9.85: a second grown shape per main species
 // species index and height factor of each procedural tree file (tall variants share the species' textures)
@@ -2345,7 +2345,7 @@ void buildProcTrees() {
         g.maxDist = ext * 0.3f;
         g.groundY = (bark.idx.empty() ? leaves.bmin.y : bark.bmin.y) + 0.05f;
         const bool noAO = ms.under;   // dense small shrubs: the AO grid shades them to black
-        if (!bark.idx.empty() && !noAO) g.applyGLB(bark, 0.8f, false);
+        if (!bark.idx.empty() && !noAO) g.applyGLB(bark, 0.35f, false);   // v1.3.39: was 0.8, thin twigs inside the crown baked to black (seen from below in autumn)
         if (!noAO) { g.applyGLB(leaves, ms.under ? 0.45f : 0.7f, true); g.applyGLB(lodSrc, ms.under ? 0.45f : 0.7f, true); }
       }
       auto a = std::make_unique<Asset>();
@@ -2441,6 +2441,8 @@ void buildProcTrees() {
     addAsset("Rock Slab.glb", {{rockOr("models/rock_slab.hwm", buildRock(23, Vec3(1.6f, 0.42f, 1.15f), 3, 0.3f)), m}}, false, nullptr);     // flat, tilted ledge
     addAsset("Rock Jagged.glb", {{rockOr("models/rock_jagged.hwm", buildRock(37, Vec3(0.9f, 1.25f, 0.85f), 6, 0.45f)), m}}, false, nullptr);  // tall, sharply fractured
     addAsset("Rock Boulder.glb", {{rockOr("models/rock_boulder.hwm", buildRock(53, Vec3(1.15f, 0.9f, 1.25f), 2, 0.25f)), m}}, false, nullptr);  // rounded, weathered
+    addAsset("Rock Moss A.glb", {{rockOr("models/rock_moss_a.hwm", buildRock(61)), m}}, false, nullptr);   // v1.3.45: Poly Haven rock_moss_set_01 (CC0), decimated to ~1100 tris
+    addAsset("Rock Moss B.glb", {{rockOr("models/rock_moss_b.hwm", buildRock(67)), m}}, false, nullptr);
     AssetMaterial b;
     b.name = "bark_stump"; b.kind = SeasonKind::Bark;
     {

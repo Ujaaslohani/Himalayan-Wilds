@@ -218,7 +218,7 @@ void main(){
   vec4 mv = u_view * vec4(a_pos.xyz, 1.0);
   float size = abs(a_pos.w);
   v_kind = a_pos.w < 0.0 ? 1.0 : a_pos.w >= 100.0 ? 2.0 : 0.0;
-  if (v_kind > 1.5) size -= 100.0;
+  if (v_kind > 1.5) size = (size - 100.0) * (1.0 + 0.3 * u_volFog + 0.2 * u_rain);   // v1.3.29: thicker air spreads the light wider (v1.3.32: much less: a 39-house village became a wall of light)
   float ps = v_kind > 1.5 ? clamp(size * u_viewH * 0.55 / -mv.z, 2.0, 900.0)
            : v_kind > 0.5 ? clamp(size * u_viewH * 0.55 / -mv.z, 1.0, 400.0) : clamp(size * u_viewH * 0.55 / -mv.z, u_viewH * 0.009, 220.0);
   if (v_kind < 0.5) mv.xyz *= max(0.0, 1.0 - 0.45 / length(mv.xyz));
@@ -235,10 +235,13 @@ void main(){
   if (d > 1.0) discard;
   if (v_kind > 1.5) {
     // light scattered in the haze around a fire or lamp: a wide, soft warm bloom that lights the air nearby
-    float a = exp(-d * d * 3.2) * (1.0 - d);
-    float thick = 1.0 + 1.2 * u_rain + 1.4 * u_volFog;   // more mist in the air: more light caught in it
+    // v1.3.29 (after Keijiro's SSMS): scattering as a sum of a tight, a mid and a very wide lobe, the wide ones weighted
+    // by how thick the air is, so a lamp in fog bleeds a broad soft glow instead of one tight disc
+    float fogK = clamp(u_volFog + 0.6 * u_rain, 0.0, 1.0);
+    float a = (exp(-d * d * 9.0) * 0.55 + exp(-d * d * 3.2) * 0.45 + exp(-d * 1.8) * 0.1 * fogK) * (1.0 - d) / (1.0 + 0.35 * fogK);
+    float thick = 1.0 + 0.5 * u_rain + 0.4 * u_volFog;   // more mist in the air: more light caught in it
     float fl = 0.9 + 0.1 * sin(u_clock * 7.3 + gl_FragCoord.x * 0.001) * sin(u_clock * 3.1);
-    fragColor = vec4(vec3(1.0, 0.6, 0.28) * a * 0.24 * thick * fl * max(u_nightAmt, 0.25 * u_volFog), 1.0);
+    fragColor = vec4(vec3(1.0, 0.6, 0.28) * a * 0.11 * thick * fl * max(u_nightAmt, 0.25 * u_volFog), 1.0);
     return;
   }
   if (v_kind > 0.5) {
@@ -547,6 +550,11 @@ void pool(float x, float y, float z, float r) { if (render::sphereVisible({x, y,
 void breath(const Vec3& p, const Vec3& dir) {
   if (g_puffs.size() >= 32) return;
   g_puffs.push_back({p, dir * 0.45f + Vec3(0, 0.08f, 0), 0, 1.6f, 1});
+}
+void dust(const Vec3& p, int n, float size) {
+  static uint32_t r = 7;
+  auto rn = [&]() { r = r * 1664525u + 1013904223u; return (r >> 8) / 16777216.0f - 0.5f; };
+  for (int i = 0; i < n && g_puffs.size() < 32; i++) g_puffs.push_back({p, Vec3(rn() * 1.6f, 0.5f + rn() * 0.6f, rn() * 1.6f), 0, 0.7f + rn() * 0.3f, size});
 }
 void mist(const Vec3& p) {   // v1.1.10: a wisp of mist lifting off the river on a cold morning
   if (g_puffs.size() >= 32) return;

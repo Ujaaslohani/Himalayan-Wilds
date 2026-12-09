@@ -37,7 +37,7 @@ unsigned g_gen = 1;
 std::vector<Layer> g_layers;
 
 bool okSpot(ResType t, float x, float z, bool core = true) {
-  if (std::fabs(x) > MAP_HALF - 25 || std::fabs(z) > MAP_HALF - 25) return false;
+  if (std::fabs(x) > MAP_HALF - 40 || std::fabs(z) > MAP_HALF - 40) return false;   // v1.3.39: the edge cliff starts at MAP_HALF-30
   if (hypot2(x, z) < SETTLEMENT_RADIUS + 5) return false;
   for (auto& c : npcs::CAMPS)
     if (hypot2(x - c.campX, z - c.campZ) < 9) return false;
@@ -46,7 +46,7 @@ bool okSpot(ResType t, float x, float z, bool core = true) {
   for (const Shrine& sh : world::SHRINES) if (hypot2(x - sh.x, z - sh.z) < 13.0f + 10) return false;
   if (world::lakeAt(x, z, 4) >= 0) return false;
   float h = world::getTerrainHeight(x, z);
-  if (h < -0.4f || h > (core ? 42 : 78)) return false;
+  if (world::realMap() ? h < -60.0f : (h < -0.4f || h > (core ? 42 : 78))) return false;   // v1.3.32: the real map's ground runs to ~380 m
   float s = std::fabs(world::getTerrainHeight(x + 1.5f, z) - world::getTerrainHeight(x - 1.5f, z)) + std::fabs(world::getTerrainHeight(x, z + 1.5f) - world::getTerrainHeight(x, z - 1.5f));
   if (s > 1.6f) return false;
   float f = world::forestDensity(x, z);
@@ -60,7 +60,64 @@ namespace resources {
 
 std::vector<std::string> requiredFiles() { return {"Rock Medium.glb", "Bush.glb", "Flower Group.glb"}; }
 
+// v1.3.32 real map: resources spread evenly. The map is cut into a 7 x 7 grid of ~235 m cells; every cell gets two
+// clusters (types taken in turn, so each kind turns up all over), placed anywhere suitable inside the cell. Before, the
+// old valley's rings (60-300 m) and height limits left the outer half of the real map almost bare.
+void spawnReal(uint32_t seed) {
+  g_nodes.clear();
+  Rng rnd(seed);
+  auto r = [&] { return rnd.next(); };
+  const int G = 7;
+  const float cell = (2 * (MAP_HALF - 30)) / G, x0 = -(MAP_HALF - 30);
+  const ResType order[4] = {RES_WOOD, RES_STONE, RES_FIBER, RES_HERB};
+  int id = 1, turn = 0;
+  for (int cz = 0; cz < G; cz++)
+    for (int cx = 0; cx < G; cx++)
+      for (int c = 0; c < 2; c++) {
+        ResType type = order[(turn++ + cx + cz) % 4];
+        float px = 0, pz = 0;
+        bool found = false;
+        for (int k = 0; k < 120 && !found; k++) {
+          px = x0 + (cx + 0.08f + r() * 0.84f) * cell;
+          pz = x0 + (cz + 0.08f + r() * 0.84f) * cell;
+          found = okSpot(type, px, pz, false);
+          if (found) for (auto& n : g_nodes) if (hypot2(n.x - px, n.z - pz) < 45) { found = false; break; }
+        }
+        if (!found) for (int k = 0; k < 60 && !found; k++) {   // that kind can't grow here (no woods for timber...): any kind
+          type = order[(int)(r() * 3.99f)];
+          px = x0 + (cx + r()) * cell; pz = x0 + (cz + r()) * cell;
+          found = okSpot(type, px, pz, false);
+        }
+        if (!found) continue;
+        int count = 2 + (int)std::floor(r() * 3);
+        for (int i = 0; i < count; i++) {
+          float x = px, z = pz;
+          bool ok = false;
+          for (int k = 0; k < 12 && !ok; k++) {
+            x = px + (r() - 0.5f) * 9; z = pz + (r() - 0.5f) * 9;
+            ok = okSpot(type, x, z, false);
+            if (ok) for (auto& n : g_nodes) if (hypot2(n.x - x, n.z - z) < 2.6f) { ok = false; break; }
+          }
+          if (!ok) continue;
+          ResNode n;
+          n.id = id++; n.type = type; n.x = x; n.z = z;
+          n.y = world::getTerrainHeight(x, z);
+          n.rot = r() * TAU;
+          n.scale = type == RES_STONE ? 0.55f + r() * 0.3f : type == RES_WOOD ? 0.85f + r() * 0.3f : 1.0f + r() * 0.15f;
+          n.left = RES_INFO[type].harvests;
+          n.regrowAt = 0;
+          g_nodes.push_back(n);
+        }
+      }
+  {  // spread check for the log: nodes per quarter of the map
+    int q[4] = {0, 0, 0, 0}; for (auto& n : g_nodes) q[(n.x > 0) + 2 * (n.z > 0)]++;
+    std::printf("resources: %zu nodes (NW %d, NE %d, SW %d, SE %d)\n", g_nodes.size(), q[0], q[1], q[2], q[3]);
+  }
+  g_dirty = true;
+}
+
 void spawn(uint32_t seed) {
+  if (world::realMap()) { spawnReal(seed); return; }
   g_nodes.clear();
   Rng rnd(seed);
   auto r = [&] { return rnd.next(); };

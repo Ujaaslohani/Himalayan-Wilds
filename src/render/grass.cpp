@@ -234,7 +234,7 @@ void main(){
   if (u_mesh > 0.5) litG += alb * u_sunCol.rgb * pow(max(dot(-Vw, u_sunDir.xyz), 0.0), 3.0) * 0.55 * sh * t;   // sun shining through thin blades
   {  // v1.1.10: morning dew: drops on the blade tips glint when you look towards the low sun
     float dew = smoothstep(0.15, 0.55, u_sunDir.x) * (1.0 - smoothstep(0.25, 0.55, u_sunDir.y)) * (1.0 - u_snow) * (1.0 - u_rain) * (1.0 - smoothstep(5.0, 12.0, -vp.z));
-    if (dew > 0.01) {
+    if (false && dew > 0.01) {   // v1.3.32: dew glints removed (asked)
       vec3 Vg = normalize(u_camPos - wpos);
       float back = pow(max(dot(-Vg, u_sunDir.xyz), 0.0), 6.0) + 0.3 * pow(max(dot(reflect(-u_sunDir.xyz, n), Vg), 0.0), 8.0);
       litG += u_sunCol.rgb * step(0.86, fract(h.x * 91.7 + h.y * 37.3)) * smoothstep(0.7, 1.0, t) * back * dew * 1.6 * sh;

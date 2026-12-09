@@ -1,4 +1,5 @@
 #include <cstring>
+#include "fx.h"
 #include "secrets.h"
 #include "skills.h"
 #include "../render/water.h"
@@ -37,6 +38,8 @@ Vec3 g_vel;
 Vec3 g_hvel, g_lastP;   // horizontal velocity from the last frame's movement (audio doppler)
 bool g_lmb = false, g_rmb = false;
 float g_fov = 75;
+// v1.3.34 camera juice: release kick, hold-breath sway, landing and hurt shake, a small fov punch
+float g_kick = 0, g_kickV = 0, g_shake = 0, g_fovPunch = 0, g_holdT = 0;
 Mat4 g_camWorld;
 Vec3 g_fwd{0, 0, -1};
 std::set<std::string> g_synced;
@@ -210,6 +213,7 @@ void releaseBow() {
     actions::addItems({{"arrow", -1}});
     B.cooldown = 0.4f;
     B.lastShotPower = B.draw;
+    g_kickV += 0.9f * B.draw; g_fovPunch += 2.5f * B.draw;   // v1.3.34: the bow kicks the view up a touch
     audio::bowRelease(0.55f + 0.45f * B.draw, 0.1f);  // your own bow: same real string-and-limb release
   }
   B.draw = 0;
@@ -269,9 +273,12 @@ void interact() {
     actions::addItems({{r.item, r.amount}});
     actions::addScore(15);
     popupItems({{r.item, r.amount}});
-    if (node->type == RES_WOOD) audio::footstepWood();
-    else if (node->type == RES_STONE) audio::footstepStone();
-    else audio::tone(Wave::Sine, 660, 990, 0.12f, 0.07f);
+    // v1.3.34 gathering juice: a solid chop / knock, chips or leaves flying, and a small jolt of the view
+    if (node->type == RES_WOOD) { audio::arrowThunk(0.9f, 0.0f, true); audio::footstepWood(); }
+    else if (node->type == RES_STONE) { audio::arrowThunk(0.7f, 0.0f, false); audio::footstepStone(); }
+    else { audio::foliageRustle(0.8f); audio::tone(Wave::Sine, 660, 990, 0.12f, 0.05f); }
+    fx::dust({node->x, world::getTerrainHeight(node->x, node->z) + 0.6f, node->z}, 5, 0.4f);
+    g_shake = std::min(1.0f, g_shake + 0.18f);
     if (r.depleted) actions::notify(r.name + " gathered clean. It will regrow in a while.");
     return;
   }
@@ -498,6 +505,7 @@ void update(float dt) {
   P.velY += g_settings.gravity * dt;
   g_feetY += P.velY * dt;
   if (g_feetY <= ground || (P.onGround && g_feetY - ground < 0.5f && P.velY <= 0)) {
+    if (!P.onGround && P.velY < -6.5f) g_shake = std::min(1.0f, g_shake + (-P.velY - 6.5f) * 0.12f);   // v1.3.34: a hard landing jolts
     if (!P.onGround && P.velY < -3.0f) {  // landing a jump in the water: a proper splash
       float ws = world::waterHeightAt(P.pos.x, P.pos.z);
       if (ws > ground - 0.05f && ws > world::getTerrainHeight(P.pos.x, P.pos.z) + 0.05f) water::ripple(P.pos.x, ws, P.pos.z, 1.4f, 1.3f);
@@ -583,11 +591,33 @@ void update(float dt) {
     indoor += (want - indoor) * std::min(1.0f, dt * 3);
     audio::setIndoor(indoor);
   }
-  Quat q = Quat::fromEulerYXZ(P.pitch, P.yaw, 0);
+  // v1.3.34 juice. Kick: a spring that throws the view up on release and settles. Sway: holding a full draw, the
+  // aim breathes; after ~3 s the arms tire and it wobbles more (shoot or let down). Shake: hard landings and hits.
+  {
+    static float lastHp = P.hp;
+    if (P.hp < lastHp - 0.5f) g_shake = std::min(1.0f, g_shake + 0.25f + (lastHp - P.hp) * 0.02f);
+    lastHp = P.hp;
+    g_kickV += (-g_kick * 220.0f - g_kickV * 22.0f) * dt;
+    g_kick += g_kickV * dt;
+    g_fovPunch *= std::max(0.0f, 1.0f - dt * 6.0f);
+    g_shake = std::max(0.0f, g_shake - dt * 2.2f);
+    g_holdT = B.draw >= 1.0f ? g_holdT + dt : 0.0f;
+  }
+  float swP = 0, swY = 0, swR = 0;
+  if (!E.photo) {
+    float c = E.clock;
+    float amp = B.draw * (B.aiming ? 0.0016f : 0.003f) * (1.0f + 3.0f * sstep(g_holdT, 3.0f, 7.0f));
+    swP = amp * std::sin(c * 1.1f) + amp * 0.5f * std::sin(c * 2.7f + 1.0f);
+    swY = amp * std::sin(c * 0.7f + 2.0f) + amp * 0.4f * std::sin(c * 3.1f);
+    float sh = g_shake * g_shake * 0.02f;
+    swP += sh * std::sin(c * 47.0f); swY += sh * std::sin(c * 39.0f + 1.3f); swR = sh * std::sin(c * 31.0f + 0.7f);
+  }
+  Quat q = Quat::fromEulerYXZ(P.pitch + g_kick * 0.6f + swP, P.yaw + swY, swR);
   g_camWorld = Mat4::compose(P.pos, q, {1, 1, 1});
   g_fwd = q.rotate({0, 0, -1});
-  float target = B.aiming ? 42 : g_settings.fov;
+  float target = (B.aiming ? 42 - 6 * B.draw : g_settings.fov - 3 * B.draw + (P.sprinting ? 4.0f : 0.0f)) + g_fovPunch;
   if (std::fabs(g_fov - target) > 0.05f) g_fov += (target - g_fov) * std::min(1.0f, dt * 12);
+  if (std::fabs(g_fov - target) <= 0.05f) g_fov = target;
 
   auto& w = E.world;
   if (!w.placing.empty() && w.placeKind != SK_COUNT) {

@@ -122,6 +122,7 @@ void update(float dt) {
     }
     if (a.pos.y <= ground + 0.05f) {
       a.pos.y = ground + 0.12f;
+      if (hypot2(a.pos.x - E.player.pos.x, a.pos.z - E.player.pos.z) < 60) fx::dust(a.pos, 3, 0.35f);   // v1.3.34
       a.state = 2;
       a.life = 14;
       makeNoise(a.pos.x, a.pos.z, 9);
@@ -129,6 +130,7 @@ void update(float dt) {
     }
     if (forest::treeTrunkAt(a.pos.x, a.pos.y, a.pos.z)) {
       a.state = 2;
+      fx::dust(a.pos, 2, 0.3f);   // v1.3.34: bark chips
       a.life = 14;
       makeNoise(a.pos.x, a.pos.z, 8);
       audio::footstepWood();

@@ -13,3 +13,5 @@ Photo textures from ambientCG (https://ambientcg.com), CC0 1.0 public domain. Re
   rock_b_col.jpg        Rock030      dark rock (boulders)
   rock_c_col.jpg        Rock063      mossy rock (boulders)
   rock_d_col.jpg        Rock020      dark streaked cliff faces
+ground_forest, ground_mud, ground_leaves, ground_grass_lush/meadow: Poly Haven forrest_ground_01, brown_mud_leaves_01, forest_leaves_02, grass_ground (CC0), v1.3.42
+rock_*.hwm: Poly Haven rock_moss_set_01 (CC0), decimated, v1.3.45

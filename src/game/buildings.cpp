@@ -6,6 +6,7 @@
 #include "../models/houses.h"
 #include "../models/temple.h"
 #include "../world/terrain.h"
+#include "secrets.h"
 #include "../render/render.h"
 
 namespace {
@@ -89,6 +90,7 @@ void resolveBuildingCollision(float& px, float& pz, float radius) {
   }
   resolveStructureCollision(px, pz, radius);
   if (px * px + pz * pz > 9000) temple::resolveCollision(px, pz, radius);
+  if (!world::POIS.empty()) secrets::resolvePoiCollision(px, pz, radius);
 }
 
 // bridge railings: keep walkers on the deck between the two fences

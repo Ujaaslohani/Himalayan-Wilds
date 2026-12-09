@@ -1,0 +1,12 @@
+realmap.txt (folder: assets/licenses)
+The game map (assets/maps/supin) is the Supin river valley on the Har Ki Dun trek, Uttarkashi district, Uttarakhand,
+made by tools/realmap/build_map.py from:
+  Heights:     Copernicus DEM GLO-30 (tile N31 E078). Produced using Copernicus WorldDEM-30 (c) DLR e.V. 2010-2014 and
+               (c) Airbus Defence and Space GmbH 2014-2018, provided under COPERNICUS by the European Union and ESA;
+               all rights reserved. Free licence for the general public.
+  Land cover:  ESA WorldCover 10 m 2021 v200 (tile N30E078). (c) ESA WorldCover project 2021 / Contains modified
+               Copernicus Sentinel data (2021) processed by ESA WorldCover consortium. CC BY 4.0.
+  River, trails, place names: (c) OpenStreetMap contributors, Open Database Licence (ODbL) 1.0,
+               https://www.openstreetmap.org/copyright. The derived map data in assets/maps/supin/map.txt is
+               available under the ODbL.
+Heights are squashed to 35 % of real so the slopes can be walked; trails to the summits and the two tarns are game additions.

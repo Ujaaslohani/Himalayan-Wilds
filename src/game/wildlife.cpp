@@ -976,6 +976,18 @@ float nearestPredator(float x, float z) {   // v1.1.0: metres to the closest liv
   }
   return std::sqrt(best);
 }
+// v1.3.34: 0..1 danger for the music: a predator stalking, charging or attacking near the player
+float threat(float x, float z) {
+  float t = 0;
+  for (auto& a : animals) {
+    if (a->hp <= 0) continue;
+    bool hostile = a->state == S_CHASE || a->state == S_ATTACK || a->state == S_POUNCE || a->state == S_CHARGE || (isPredator(a->sp) && a->state == S_STALK);
+    if (!hostile) continue;
+    float d = hypot2(a->x - x, a->z - z);
+    t = std::max(t, 1.0f - sstep(d, 25.0f, 90.0f));
+  }
+  return t;
+}
 int nearPositions(float x, float z, float r, float* out, int maxN) {
   int n = 0;
   for (auto& a : animals) {
@@ -1059,6 +1071,29 @@ void spawn(uint32_t seed) {
     herds.push_back(std::move(herd));
     perBiome[b]++;
     n++;
+  }
+  // v1.3.32 real map: predators keep the temple trails. One group on each temple's climb (40% of the way up) and one
+  // by its approach trail near the trailhead, 10-14 m off the path; they keep to their ground (no migrating)
+  if (world::realMap()) {
+    static const Species UP[5] = {SP_LEOPARD, SP_WOLF, SP_BEAR, SP_LEOPARD, SP_WOLF}, LOW[5] = {SP_WOLF, SP_LEOPARD, SP_WOLF, SP_BEAR, SP_LEOPARD};
+    Rng rp(seed * 7919u + 3);
+    auto place = [&](Species sp, const std::vector<P2>& pts, float f) {
+      if (pts.size() < 4) return;
+      size_t i = std::min(pts.size() - 2, (size_t)(f * (pts.size() - 1)));
+      float tx = pts[i + 1][0] - pts[i][0], tz = pts[i + 1][1] - pts[i][1], l = std::max(1e-3f, hypot2(tx, tz));
+      float side = rp.next() < 0.5f ? -1.0f : 1.0f, off = 10 + rp.next() * 4;
+      float x = pts[i][0] - tz / l * off * side, z = pts[i][1] + tx / l * off * side;
+      auto herd = std::make_unique<Herd>();
+      herd->sp = sp; herd->ax = x; herd->az = z;
+      herd->migT = 1e9f;
+      herd->size = std::max(1, SPEC[sp].herdLo + (sp == SP_WOLF ? 1 : 0));
+      for (int k = 0; k < herd->size; k++) makeAnimal(sp, herd.get(), x + (rp.next() - 0.5f) * 6, z + (rp.next() - 0.5f) * 6, &rp);
+      herds.push_back(std::move(herd));
+    };
+    for (size_t r = 0; r < world::ROUTES.size() && r < 5; r++) {
+      place(UP[r], world::ROUTES[r].pts, 0.4f);
+      if (r < world::ROADS.size()) place(LOW[r], world::ROADS[r].pts, 0.7f);   // roads 0-4: village to each trailhead
+    }
   }
 }
 
@@ -1144,6 +1179,8 @@ void damage(Animal* a, float dmg, bool headshot) {
   if (!PRED(a->sp)) { markDanger(a->x, a->z); if (a->herd) a->herd->migT = 0; }
   if (a->state == S_GRAZE || a->state == S_WALK || a->state == S_FEED) dmg *= skills::sneakMult();   // it never saw you coming
   a->hp -= (headshot ? dmg * skills::headMult() : dmg) * 0.5f;  // animals take half damage
+  a->flinch = 1.0f;   // v1.3.34: the body jolts away from the arrow
+  fx::dust({a->x, a->y + 0.7f, a->z}, 4, 0.5f);
   const Vec3& p = E.player.pos;
   const PredDef* D = PRED(a->sp);
   HudEvent ev;
@@ -1567,7 +1604,9 @@ static void fill(bool shadow) {
           else if (!ss.shook && ss.wet > 0.85f && a->gaitV < 0.3f) { ss.shook = true; ss.shakeT = 1.6f; }
           ss.shakeT = std::max(0.0f, ss.shakeT - dt);
         }
-        Mat4 xf = Mat4::compose({a->x, a->y + a->leap + a->rear * 0.25f, a->z}, Quat::axisAngle({0, 1, 0}, a->yaw) * Quat::axisAngle({1, 0, 0}, tp) * Quat::axisAngle({0, 0, 1}, tr), {sc, sc, sc});
+        float fl = 0;
+        if (a->flinch > 0) { if (!shadow) a->flinch = std::max(0.0f, a->flinch - dt * 3.5f); fl = a->flinch * a->flinch * std::sin(a->flinch * 18.0f); }   // v1.3.34 hit jolt
+        Mat4 xf = Mat4::compose({a->x, a->y + a->leap + a->rear * 0.25f - 0.06f * a->flinch, a->z}, Quat::axisAngle({0, 1, 0}, a->yaw + 0.12f * fl) * Quat::axisAngle({1, 0, 0}, tp - 0.1f * fl) * Quat::axisAngle({0, 0, 1}, tr + 0.18f * fl), {sc, sc, sc});
         if (shadow) g_skinShadow.push_back({a, sm, xf});
         else {
           stepSkin(a, sm, dt);
@@ -1602,6 +1641,7 @@ static void fill(bool shadow) {
     if (a->fall > 0) q = q * Quat::axisAngle({0, 0, 1}, (a->fall * PI) / 2);
     if (a->rear > 0.01f) q = q * Quat::axisAngle({1, 0, 0}, -a->rear * 0.75f);
     else if (a->leap > 0.01f) q = q * Quat::axisAngle({1, 0, 0}, -0.25f * signf(a->speed));
+    if (a->flinch > 0) { if (!shadow) a->flinch = std::max(0.0f, a->flinch - dt * 3.5f); roll += 0.18f * a->flinch * a->flinch * std::sin(a->flinch * 18.0f); }   // v1.3.34 hit jolt
     q = q * Quat::axisAngle({1, 0, 0}, spine) * Quat::axisAngle({0, 0, 1}, roll);
     Mat4 base = Mat4::compose({a->x, a->y + bob + a->fall * M.shadowRadius * 0.35f + a->leap + a->rear * 0.25f, a->z}, q, {1, 1, 1});
     float dCam = hypot2(a->x - render::cam.pos.x, a->z - render::cam.pos.z);

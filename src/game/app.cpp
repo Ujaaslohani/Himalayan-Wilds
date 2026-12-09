@@ -160,6 +160,8 @@ void blockersChanged() {
     list.push_back({s.x, s.z, s.kind == SK_PATH ? 1.3f : structureRadius(s.kind) + (small ? 0.8f : 2.5f)});
   }
   list.push_back({0, 9, 3});
+  if (world::realMap()) for (auto& sh : world::SHRINES) list.push_back({sh.x, sh.z, 26.0f});   // v1.3.32 temple courtyards
+  for (auto& q : world::POIS) list.push_back({q.x, q.z, q.kind == "hamlet" ? 18.0f : q.kind == "thach" ? 11.0f : 2.0f});   // v1.3.31 keep trees and rocks off them
   forest::setBlockers(list);
   std::vector<std::array<float, 4>> paths;   // v1.3.24: no grass on the stone paths the player laid (2 m squares)
   for (auto& st : A.structures) if (st.kind == SK_PATH) paths.push_back({st.x, st.z, st.rot, 1.0f});

@@ -9,6 +9,7 @@
 #include "../game/engine.h"
 #include "../game/season.h"
 #include "../game/wildlife.h"
+#include "../game/extras.h"
 #include "../world/terrain.h"
 #include <mutex>
 #include <map>
@@ -67,6 +68,7 @@ struct Voice {
   float rate = 1;               // V_SAMPLE playback rate (doppler)
   bool ui = false;              // v1.2: started while the game was paused (menu clicks): plays; everything else waits
   float lpFar = 0;              // V_SAMPLE positional: head-shadow low-pass state of the far ear
+  bool dry = false;             // v1.3.35: skips the reverb (thunder: the recording already carries its own roll)
 };
 
 struct Bed {
@@ -119,6 +121,24 @@ struct Hopper {
 };
 Hopper g_hop[4];
 std::atomic<float> g_crickTarget{0}, g_dayBugTarget{0};
+// v1.3.34 reverb on one-shot sounds (footsteps, arrows, calls): a small Freeverb-style room whose size and wet amount
+// follow the place (open meadow: almost dry; forest: short soft tail; cliffs and gorges: long echoey tail; indoors: tight)
+std::atomic<float> g_revWet{0.08f}, g_revFb{0.75f}, g_revDamp{0.35f};
+struct Comb { std::vector<float> b; size_t i = 0; float lp = 0; float run(float x, float fb, float d) { float y = b[i]; lp = y * (1 - d) + lp * d; b[i] = x + lp * fb; if (++i >= b.size()) i = 0; return y; } };
+struct Allp { std::vector<float> b; size_t i = 0; float run(float x) { float y = b[i]; float o = -x + y; b[i] = x + y * 0.5f; if (++i >= b.size()) i = 0; return o; } };
+Comb g_combL[4], g_combR[4];
+Allp g_apL[2], g_apR[2];
+float g_revWetS = 0.08f;
+std::vector<float> g_dryBuf;
+void initReverb() {
+  const int cl[4] = {1557, 1617, 1491, 1422}, al[2] = {556, 441};
+  for (int k = 0; k < 4; k++) { g_combL[k].b.assign(cl[k] * SR / 44100, 0.0f); g_combR[k].b.assign((cl[k] + 23) * SR / 44100, 0.0f); }
+  for (int k = 0; k < 2; k++) { g_apL[k].b.assign(al[k] * SR / 44100, 0.0f); g_apR[k].b.assign((al[k] + 23) * SR / 44100, 0.0f); }
+}
+// v1.3.34 tension score: when something hunts the player a low pulse, a dark drone and a tremolo string swell in
+// under (and duck) the main music; fades back out ~6 s after the danger passes
+std::atomic<float> g_threat{0};
+float g_tensG = 0; double g_tensPh[4] = {0, 0, 0, 0}; float g_tensLp = 0, g_tensT = 0;
 float g_crickGain = 0, g_dayBugGain = 0;
 Biquad g_bugBq, g_bugBq2;
 size_t g_bugPos = 0;
@@ -166,8 +186,13 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
   // stopped); ambience loops, insects, wind/rain beds and music hold too. Only sounds started in the menu play.
   const bool paused = g_paused.load();
   if (paused) for (auto& v : g_voices) if (!v.ui) v.start += frames * (double)dt;
+  // v1.3.35: dry voices (thunder) bypass the reverb: loud, long rumbles ringing through the comb filters sounded
+  // metallic and pumped the limiter
+  if (g_dryBuf.size() < frames * 2) g_dryBuf.resize(frames * 2);
+  std::fill(g_dryBuf.begin(), g_dryBuf.begin() + frames * 2, 0.0f);
   for (auto& v : g_voices) {
     if (paused && !v.ui) continue;
+    float* dst = v.dry ? g_dryBuf.data() : o;
     if (v.start >= tBlockEnd || t0 > v.start + v.dur + 0.03) continue;  // not started yet / finished: skip the whole block
     float pl = std::sqrt(0.5f * (1 - v.pan)), pr = std::sqrt(0.5f * (1 + v.pan));
     float g = 0;
@@ -194,8 +219,8 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
         float fade = std::min(1.0f, (v.dur - lt) / 0.05f);
         float sv2 = v.gain * fade * sv;
         if (std::fabs(v.pan) < 0.02f) {   // centred / non-positional: the recording's own stereo
-          o[i * 2] += (c[0] + (c[2] - c[0]) * fr) * sv2 * pl * 1.41f;
-          o[i * 2 + 1] += (c[1] + (c[3] - c[1]) * fr) * sv2 * pr * 1.41f;
+          dst[i * 2] += (c[0] + (c[2] - c[0]) * fr) * sv2 * pl * 1.41f;
+          dst[i * 2 + 1] += (c[1] + (c[3] - c[1]) * fr) * sv2 * pr * 1.41f;
           continue;
         }
         // positional (binaural-style): the near ear gets the sound first and full; the farS ear hears it up to
@@ -209,8 +234,8 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
         v.lpFar += (farS - v.lpFar) * lpK;
         float nearG = 1.0f, farG = (1.0f - ap) * (1.0f - ap) * 0.9f + 0.04f;
         float L = v.pan < 0 ? mono * nearG : v.lpFar * farG, R = v.pan < 0 ? v.lpFar * farG : mono * nearG;
-        o[i * 2] += L * sv2 * 1.1f;
-        o[i * 2 + 1] += R * sv2 * 1.1f;
+        dst[i * 2] += L * sv2 * 1.1f;
+        dst[i * 2 + 1] += R * sv2 * 1.1f;
         continue;
       }
       if (v.kind == V_OSC) {
@@ -228,10 +253,24 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
         s = v.bq.run(g_noise[idx]);
       }
       s *= g * sv;
-      o[i * 2] += s * pl;
-      o[i * 2 + 1] += s * pr;
+      dst[i * 2] += s * pl;
+      dst[i * 2 + 1] += s * pr;
     }
   }
+  // v1.3.34: the voices alone are in o[] here: run them through the room
+  if (!paused && !g_combL[0].b.empty()) {
+    float fb = g_revFb.load(), dmp = g_revDamp.load(), wt = g_revWet.load();
+    for (ma_uint32 i = 0; i < frames; i++) {
+      g_revWetS += (wt - g_revWetS) * 0.0005f;
+      if (g_revWetS < 0.004f) continue;
+      float in = (o[i * 2] + o[i * 2 + 1]) * 0.12f;
+      float l = 0, r = 0;
+      for (int k = 0; k < 4; k++) { l += g_combL[k].run(in, fb, dmp); r += g_combR[k].run(in, fb, dmp); }
+      for (int k = 0; k < 2; k++) { l = g_apL[k].run(l); r = g_apR[k].run(r); }
+      o[i * 2] += l * g_revWetS; o[i * 2 + 1] += r * g_revWetS;
+    }
+  }
+  for (ma_uint32 i = 0; i < frames * 2; i++) o[i] += g_dryBuf[i];
   // ambience loops: each runs on, switching to another take of the same kind at the end of a take (0.4 s crossfade)
   if (!paused) {
     float sv0 = g_sfxMuted ? 0.0f : g_sfxVol.load();
@@ -348,8 +387,34 @@ void callback(ma_device*, void* out, const void*, ma_uint32 frames) {
       o[i * 2 + 1] += s * pr;
     }
   }
+  if (!paused) {   // v1.3.34 tension layer
+    float th = g_musicMuted ? 0.0f : g_threat.load();
+    float mv = g_musicVol.load() * 1.6f;
+    if (th > 0.01f || g_tensG > 1e-4f) {
+      const float kk = 1 - std::exp(-dt / (th > g_tensG ? 1.2f : 4.0f));
+      for (ma_uint32 i = 0; i < frames; i++) {
+        g_tensG += (th - g_tensG) * kk;
+        g_tensT += dt;
+        // dark drone: two detuned saws on A1 (55 Hz) through a soft low-pass
+        g_tensPh[0] += 55.0 * dt; g_tensPh[1] += 55.35 * dt;
+        float dr = osc(Wave::Sawtooth, g_tensPh[0]) + osc(Wave::Sawtooth, g_tensPh[1]);
+        g_tensLp += (dr - g_tensLp) * 0.02f;
+        // heartbeat: a double thump, faster as the danger closes in
+        float per = 1.0f - 0.35f * g_tensG, bt = std::fmod(g_tensT, per);
+        float th1 = bt < 0.12f ? std::sin(bt / 0.12f * 3.14159f) : 0.0f, th2 = (bt > 0.2f && bt < 0.3f) ? 0.7f * std::sin((bt - 0.2f) / 0.1f * 3.14159f) : 0.0f;
+        g_tensPh[2] += (48.0 - 10.0 * bt) * dt;
+        float beat = (float)std::sin(g_tensPh[2] * TWO_PI) * (th1 + th2);
+        // high tremolo string (a minor second above E5 sits uneasy)
+        g_tensPh[3] += 659.3 * dt;
+        float trem = 0.5f + 0.5f * (float)std::sin(g_tensT * TWO_PI * 7.0);
+        float str = ((float)std::sin(g_tensPh[3] * TWO_PI) + 0.6f * (float)std::sin(g_tensPh[3] * TWO_PI * 1.0595)) * trem * sstep(g_tensG, 0.4f, 0.9f);
+        float s = (g_tensLp * 0.22f + beat * 0.55f * sstep(g_tensG, 0.2f, 0.6f) + str * 0.04f) * g_tensG * mv;
+        o[i * 2] += s; o[i * 2 + 1] += s;
+      }
+    }
+  }
   if (!paused && g_musicOk && g_musicPlaying && !g_musicMuted) {
-    float mv = g_musicVol.load();
+    float mv = g_musicVol.load() * (1.0f - 0.7f * std::min(1.0f, g_tensG * 1.5f));   // the tension layer ducks the score
     size_t n = g_musicPcm.size();
     for (ma_uint32 i = 0; i < frames * 2; i++) {
       o[i] += g_musicPcm[g_musicPos] * mv;
@@ -425,8 +490,9 @@ void atone(double at, Wave w, float f0, float f1, float dur, float gain, float p
   push(v);
 }
 
-void aburst(double at, int ftype, float freq, float q, float dur, float gain, float pan = 0, float attack = 0.004f) {
+void aburst(double at, int ftype, float freq, float q, float dur, float gain, float pan = 0, float attack = 0.004f, bool dry = false) {
   Voice v{};
+  v.dry = dry;
   v.kind = V_NOISE;
   v.env = E_TONE;
   v.start = at;
@@ -535,6 +601,7 @@ bool init() {
   }
   g_bugBq.set(2, 6400, 1.3f);
   g_bugBq2.set(2, 8600, 1.6f);
+  initReverb();
   ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
   cfg.playback.format = ma_format_f32;
   cfg.playback.channels = 2;
@@ -761,6 +828,16 @@ void update(float) {}
 // ---- animal voices (synthesised): sp 1 boar, 3 wolf, 4 bear, 5 leopard; call 0 = warning, 1 = attack ----
 void setPaused(bool p) { g_paused = p; }
 bool playClip(const char* name, float gain, float pan, double delay) { return playClipRate(name, gain, pan, delay, 1.0f); }
+bool playClipDry(const char* name, float gain, float pan, double delay) {   // v1.3.35: no reverb
+  const std::vector<Clip>* b = bank(name);
+  if (!b || !g_ok || g_sfxMuted) return false;
+  const Clip& c = (*b)[(size_t)(rnd() * b->size()) % b->size()];
+  Voice vo{};
+  vo.kind = V_SAMPLE; vo.env = E_TONE; vo.start = now() + delay; vo.clip = &c;
+  vo.dur = (float)(c.pcm.size() / 2) / SR; vo.gain = gain; vo.pan = pan; vo.dry = true;
+  push(vo);
+  return true;
+}
 bool playClipRate(const char* name, float gain, float pan, double delay, float rate) {
   const std::vector<Clip>* b = bank(name);
   if (!b || !g_ok || g_sfxMuted) return false;
@@ -1005,23 +1082,23 @@ void ringBell(int strikes, float gap) {
 void thunder(float delay, float dist) {
   if (!g_ok || g_sfxMuted) return;
   // v1.1.0: a recorded-style thunder clip (crack + long rolling rumble with mid-band grit, audible on small speakers)
-  float tp = rnd() * 1.0f - 0.5f, tg = std::min(1.0f, 0.95f * (1.15f - dist));
-  if (audio::playClip("thunder", tg, tp, delay)) {
-    // the valley throws the rumble back off the mountainsides: a later, softer copy from the other side
-    audio::playClip("thunder", tg * 0.3f, -tp * 0.8f, delay + 0.9 + rnd() * 0.8);
-    return;
-  }
+  // v1.3.38: layered takes (overlapping deep rolls with their own swells, a little crackle when close, mic grit; no
+  // opening bang) plus the old take the player liked (thunder_mid4). Three sets by distance. Played centred: each take carries its own stereo position and valley echo, so there is no
+  // extra echo copy and no per-ear delay (that mono fold-down plus the doubled take is what sounded robotic).
+  float tg = std::min(1.0f, 0.4f * (1.25f - dist));   // v1.3.38: the new takes are mastered ~3x hotter than the old ones
+  const char* set = dist < 0.45f ? "thunder_near" : dist < 0.75f ? "thunder_mid" : "thunder_far";
+  if (audio::playClipDry(set, tg, 0.0f, delay) || audio::playClipDry("thunder", tg, 0.0f, delay)) return;
   double t = now() + delay;
   // v0.9.90: the storm recordings already carry thunder; the synthetic rumble only adds weight under them, so it is
   // quieter and swells in softly (its loud noise bursts were what sounded broken)
   float g = (g_loops[L_STORM].clips.empty() ? 0.22f : 0.1f) * (1.1f - dist);
   float pan = rnd() * 1.2f - 0.6f;
-  if (dist < 0.4f) aburst(t, 2, 1400, 0.7f, 0.35f, g * 0.35f, pan, 0.02f);  // close strike: a crack first
+  if (dist < 0.4f) aburst(t, 2, 1400, 0.7f, 0.35f, g * 0.35f, pan, 0.02f, true);  // close strike: a crack first
   // long low rumble from a few filtered noise rolls, spaced so they don't pile up into one huge peak
   int rolls = 3 + (int)(rnd() * 3);
   for (int k = 0; k < rolls; k++) {
     double at = t + 0.1 + k * (0.55 + rnd() * 0.5);
-    aburst(at, 0, 70 + rnd() * 90, 0.6f, 1.8f + rnd() * 1.6f, g * (1.0f - k * 0.15f), pan + (rnd() - 0.5f) * 0.4f, 0.35f);
+    aburst(at, 0, 70 + rnd() * 90, 0.6f, 1.8f + rnd() * 1.6f, g * (1.0f - k * 0.15f), pan + (rnd() - 0.5f) * 0.4f, 0.35f, true);
   }
 }
 
@@ -1046,7 +1123,7 @@ void update(float dt) {
   const Vec3& p = E.player.pos;
   float gust = 0.6f + 0.4f * std::sin(E.clock * 0.23f) * std::sin(E.clock * 0.071f + 1);
   gust *= 0.55f + 0.45f * std::min(2.2f, wind.strength);   // v1.1.11: the weather's wind (the one bending the trees) drives the bed
-  float w = (0.025f + 0.07f * season.snow + 0.06f * season.fall + std::max(0.0f, (p.y - 40) / 80) * 0.06f) * gust * on;
+  float w = (0.025f + 0.07f * season.snow + 0.06f * season.fall + std::min(0.12f, std::max(0.0f, (p.y - 40) / 80) * 0.06f) + 0.08f * sstep(p.y, 80.0f, 400.0f)) * gust * on;   // v1.3.34: high ridges roar
   w *= 1 + 3.0f * sky::blizzard();  // blizzard wind roar
   g_beds[0].target = w;
   g_beds[0].freqTarget = 300 + gust * 380 + season.fall * 200;
@@ -1054,6 +1131,10 @@ void update(float dt) {
   float rd = q.d < 1e8f ? std::max(0.0f, q.d - q.hw) : 1e4f;
   float frozen = 1 - 0.75f * std::min(1.0f, season.snow);
   float nearAmt = std::pow(std::max(0.0f, 1 - rd / 75), 2.0f) * frozen * on * (1 + q.flow * 0.6f);
+  {  // v1.3.34: side streams babble too (quieter, shorter reach than the river)
+    float shw = 0, sd = world::streamDist(p.x, p.z, nullptr, &shw);
+    if (sd < 1e8f) nearAmt = std::max(nearAmt, std::pow(std::max(0.0f, 1 - std::max(0.0f, sd - shw) / 30), 2.0f) * 0.55f * frozen * on);
+  }
   // lakes are still water: near a lake the rushing-river bed fades out and only a soft lapping remains
   // (the river's ends run into the lakes, so its nearest point used to be right under the lake)
   float lakeAmt = 0, lakeNear = 0;
@@ -1097,7 +1178,7 @@ void update(float dt) {
     dripT -= dt; rustT -= dt;
     if (rain < 0.05f && wetT > 0.02f && canopy > 0.3f && in < 0.5f && dripT <= 0) {
       dripT = (0.15f + rnd() * 0.6f) / (wetT * canopy);
-      aburst(now(), 2, 900 + rnd() * 900, 3.0f, 0.05f, 0.02f * wetT, rnd() * 1.6f - 0.8f, 0.001f);
+      aburst(now(), 2, 900 + rnd() * 900, 3.0f, 0.05f, 0.02f * wetT, rnd() * 1.6f - 0.8f, 0.001f, true);
     }
     if (gust * wind.strength > 1.15f && canopy > 0.25f && in < 0.5f && rustT <= 0 && E.playing) {
       rustT = 2.5f + rnd() * 4;
@@ -1130,6 +1211,30 @@ void update(float dt) {
     g_beds[0].target *= (0.55f + 0.55f * open) * (1 - 0.4f * cov);
     g_beds[0].freqTarget *= 1 - 0.3f * cov;
   }
+  {
+    // v1.3.34 room: rock walls close by (terrain rising >8 m within 25 m in several directions) give a long echo,
+    // forest a short soft tail, open ground almost none, indoors a tight small room
+    static float cliffS = 0, rT = 0;
+    rT -= dt;
+    if (rT <= 0) {
+      rT = 0.4f;
+      int up = 0;
+      for (int k = 0; k < 8; k++) {
+        float a = k * 0.785f;
+        for (float r : {12.0f, 25.0f}) if (world::getTerrainHeight(p.x + std::cos(a) * r, p.z + std::sin(a) * r) > p.y + 8.0f) { up++; break; }
+      }
+      cliffS = clampf((up - 1) / 4.0f, 0, 1);
+    }
+    float cov = envmap::canopyAt(p.x, p.z), open = envmap::openAt(p.x, p.z);
+    float wet = 0.05f + 0.12f * cov + 0.35f * cliffS + 0.22f * in - 0.04f * open;
+    float fb = 0.72f + 0.06f * cov + 0.14f * cliffS - 0.14f * in;
+    g_revWet = clampf(wet, 0.02f, 0.5f) * on;
+    g_revFb = clampf(fb, 0.55f, 0.88f);
+    g_revDamp = 0.25f + 0.3f * cov - 0.1f * cliffS;
+    // tension score: hunting predators, or bandits about to spot the player
+    float bx, bz, ba = extras::banditsActive() ? extras::banditAwareness(bx, bz) : 0.0f;
+    g_threat = E.playing ? std::max(wildlife::threat(p.x, p.z), sstep(ba, 0.3f, 0.9f)) : 0.0f;
+  }
   if (rain > 0.05f && E.playing && in < 0.5f) {
     dropT -= dt;
     if (dropT < -0.25f) dropT = 0;  // after a hitch, don't fire a backlog of drops in one go
@@ -1137,8 +1242,8 @@ void update(float dt) {
       dropT += 0.02f + rnd() * (0.12f - 0.08f * rain);
       float dg = 0.012f + rnd() * 0.02f;
       double at = now() + rnd() * 0.02;
-      if (rnd() < 0.25f + canopy * 0.4f) aburst(at, 2, 900 + rnd() * 900, 3.0f, 0.05f, dg * 1.4f, rnd() * 1.6f - 0.8f, 0.001f);  // fat drip off leaves
-      else aburst(at, 2, 2500 + rnd() * 3500, 2.5f, 0.025f, dg, rnd() * 1.6f - 0.8f, 0.001f);   // drop on grass / ground
+      if (rnd() < 0.25f + canopy * 0.4f) aburst(at, 2, 900 + rnd() * 900, 3.0f, 0.05f, dg * 1.4f, rnd() * 1.6f - 0.8f, 0.001f, true);  // fat drip off leaves
+      else aburst(at, 2, 2500 + rnd() * 3500, 2.5f, 0.025f, dg, rnd() * 1.6f - 0.8f, 0.001f, true);   // drop on grass / ground
     }
   }
 

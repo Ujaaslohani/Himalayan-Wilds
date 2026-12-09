@@ -15,7 +15,8 @@ void drawRacks();                                  // v1.1.3: chilli / maize dry
 void drawSmoke();                                  // chimney smoke (transparent pass)
 void drawCave();                                   // after the terrain: the tunnel behind the falls
 bool bridgeDeck(float x, float z, float feetY, float& y);  // plank bridges over the outer river crossings
-bool caveFloor(float x, float z, float feetY, float& y);  // walkable floor inside the cave
+bool caveFloor(float x, float z, float feetY, float& y);
+void resolvePoiCollision(float& px, float& pz, float radius);   // v1.3.34: ruin / thach walls, cairns  // walkable floor inside the cave
 void onShot(float x, float z);                      // bow released here (gorge echo)
 bool arrowStep(const Vec3& a, const Vec3& b);       // arrow segment: true if it struck the temple bell
 void onWhiteDeerKilled();

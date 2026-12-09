@@ -13,6 +13,10 @@
 namespace {
 
 const char* GROUND_COMMON = R"(
+// v1.3.31: height bands (rock, scree, snow lines) read on a squeezed height on the real map, where the ridges rise ~2.5x
+// higher than the old valley's but are forested to their tops. 0 on the old map (the uniform's default)
+uniform float u_realHk;
+float hY(float y){ return y * (1.0 - u_realHk); }
 // pre-baked 32 m ground detail tile: rg = bump slope, b = trail-stone shade, a = puddle mask
 uniform sampler2D u_gdet;
 vec4 gdet(vec3 wp){ return texture(u_gdet, wp.xz * (1.0 / 32.0)); }
@@ -45,10 +49,10 @@ vec3 groundShade(vec3 sc, vec3 wp, float ny, float road){
     if (sNear) {
       float sSt = vnoise(wp.xz * 0.35 + vec2(wp.y * 0.21, -wp.y * 0.17));
       float sCr = vnoise(wp.xz * 0.9 + wp.y * 0.3);
-      sc *= mix(1.0, (0.86 + 0.2 * sSt) * (0.86 + 0.2 * smoothstep(0.2, 0.65, sCr)), sSteep * smoothstep(60.0, 120.0, wp.y));
+      sc *= mix(1.0, (0.86 + 0.2 * sSt) * (0.86 + 0.2 * smoothstep(0.2, 0.65, sCr)), sSteep * smoothstep(60.0, 120.0, hY(wp.y)));
     } else {
       float sSt = vnoise(wp.xz * 0.02 + vec2(wp.y * 0.013, -wp.y * 0.017));
-      sc *= mix(1.0, (0.88 + 0.18 * sSt) * 0.96, sSteep * smoothstep(70.0, 130.0, wp.y));
+      sc *= mix(1.0, (0.88 + 0.18 * sSt) * 0.96, sSteep * smoothstep(70.0, 130.0, hY(wp.y)));
     }
   }
   float sFlat = smoothstep(0.68, 0.92, ny);
@@ -62,13 +66,13 @@ vec3 groundShade(vec3 sc, vec3 wp, float ny, float road){
     float cover = clamp(u_snow, 0.0, 1.0) * 0.72 * sDry;          // even deep winter leaves bare patches (~25% of flats)
     // v1.1.6: autumn's light dusting (season snow 0.25) belongs on the high ground, not the valley floor: the village
     // square kept tipping into white patches whenever anything nudged its normals or flatness
-    cover *= mix(1.0, smoothstep(55.0, 130.0, wp.y), clamp(u_autumn, 0.0, 1.0));
+    cover *= mix(1.0, smoothstep(55.0, 130.0, hY(wp.y)), clamp(u_autumn, 0.0, 1.0));
     float thr = 1.15 - cover;
     sAmt = smoothstep(thr, thr + 0.16, field);
     float fringe = sAmt * (1.0 - sAmt) * 4.0;                      // where the snow thins
     vec3 sCol = mix(vec3(0.70, 0.75, 0.83), vec3(0.9, 0.92, 0.96), f2) * (0.92 + 0.08 * sN1);
     sCol = mix(sCol, vec3(0.5, 0.48, 0.45), fringe * 0.45);       // slushy, earthy edge
-    vec3 bare = mix(sc, mix(vec3(0.3, 0.25, 0.18), vec3(0.42, 0.38, 0.24), f3), 0.85 * clamp(u_snow * 1.5, 0.0, 1.0) * mix(1.0, smoothstep(55.0, 130.0, wp.y), clamp(u_autumn, 0.0, 1.0)));  // no summer-green between drifts  // frozen earth and dead grass between drifts
+    vec3 bare = mix(sc, mix(vec3(0.3, 0.25, 0.18), vec3(0.42, 0.38, 0.24), f3), 0.85 * clamp(u_snow * 1.5, 0.0, 1.0) * mix(1.0, smoothstep(55.0, 130.0, hY(wp.y)), clamp(u_autumn, 0.0, 1.0)));  // no summer-green between drifts  // frozen earth and dead grass between drifts
     sc = mix(bare, sCol, sAmt);
   }
   return sc;
@@ -86,7 +90,7 @@ float mountainDetailK(vec3 wp, float ny, float k){
   float rb = vnoise(sp * vec2(0.03, 0.05)) * 0.5 + vnoise(wp.xz * 0.011 + 4.0) * 0.3 + vnoise(sp * 0.13 + 2.0) * 0.2;
   float gul = smoothstep(0.5, 0.85, vnoise(vec2(sp.x * 0.14, sp.y * 0.012)));
   float rid = smoothstep(0.62, 0.92, vnoise(vec2(sp.x * 0.09, sp.y * 0.02) + 7.0));
-  float hi = smoothstep(80.0, 150.0, wp.y);
+  float hi = smoothstep(80.0, 150.0, hY(wp.y));
   return mix(1.0, mix(0.6, 1.3, rb) * (1.0 - 0.4 * gul) * (1.0 + 0.28 * rid) * mix(1.0, bl, 0.7), (0.3 + 0.7 * steep) * mix(0.3, 1.0, hi));
 }
 float mountainDetail(vec3 wp, float ny){
@@ -337,6 +341,8 @@ void main(){
 )";
 
 const char* TERRAIN_FS = R"(
+uniform sampler2D u_trail;   // v1.3.29 footprints (1024 x 1024 over 32 m round the player)
+uniform vec3 u_trailO;
 #ifndef CACHE_BAKE
 in vec3 v_wpos;
 in vec2 v_cell;
@@ -465,12 +471,12 @@ void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3
     float wTrail = smoothstep(0.05, 0.5, road) * dryG;
     float wMud = smoothstep(0.35, 0.7, wet) * (1.0 - road) * (1.0 - wForest * 0.5) * dryG;
     float wDirt = smoothstep(0.6, 0.74, dm.a) * (1.0 - road) * (1.0 - wForest) * dryG;
-    float wScree = smoothstep(0.93, 0.78, n.y) * (1.0 - road) * mix(0.5, 1.0, smoothstep(40.0, 110.0, wp.y)) * dryG;
+    float wScree = smoothstep(0.93, 0.78, n.y) * (1.0 - road) * mix(0.5, 1.0, smoothstep(40.0, 110.0, hY(wp.y))) * dryG;
     // v1.3: stony shore: a band of wet grey gravel along every lake and river edge, and pale granite slabs breaking
     // through the grass on open slopes (RDR2-style mountain meadow)
     float wShore = wv.g > 0.3 ? smoothstep(1.4, 0.25, wp.y - wv.r) * (1.0 - smoothstep(0.02, 0.12, wv.r - wp.y)) * (1.0 - road) : 0.0;
     float wSlab = smoothstep(0.6, 0.72, vnoise(wp.xz * 0.045 + 11.0) * 0.75 + vnoise(wp.xz * 0.19) * 0.25) * smoothstep(0.985, 0.9, n.y)
-                * smoothstep(25.0, 70.0, wp.y) * (1.0 - road) * (1.0 - wForest) * dryG * (1.0 - wShore);
+                * smoothstep(25.0, 70.0, hY(wp.y)) * (1.0 - road) * (1.0 - wForest) * dryG * (1.0 - wShore);
     // around every boulder the ground turns to grit, flakes and small stones broken off it, so rock and soil
     // grade into each other instead of a boulder sitting on a lawn
     float rm = texture(u_rockMask, envUV(wp.xz)).r;
@@ -517,12 +523,12 @@ void terrainMaterial(vec3 wp, vec3 n, vec2 cell, float fd, out vec3 sc, out vec3
       nb = normalize(nb + vec3(-g.x, 0.0, -g.y) * 0.05 * (1.0 - smoothstep(20.0, 30.0, fd)) * (1.0 - u_snow));
     }
   }
-  float steepN = (1.0 - smoothstep(0.4, 0.82, n.y)) * (1.0 - smoothstep(20.0, 32.0, fd)) * mix(0.35, 1.0, max(smoothstep(70.0, 125.0, wp.y), 1.0 - smoothstep(0.4, 0.62, n.y)));
+  float steepN = (1.0 - smoothstep(0.4, 0.82, n.y)) * (1.0 - smoothstep(20.0, 32.0, fd)) * mix(0.35, 1.0, max(smoothstep(70.0, 125.0, hY(wp.y)), 1.0 - smoothstep(0.4, 0.62, n.y)));
   if (steepN > 0.01) {
     vec3 nr = nb;
     // v1.3: pale lichen-flecked granite (Rock051) with darker water-streaked faces (Rock020) on the big cliffs;
     // both are sampled only across the blend band between them
-    float kD = smoothstep(0.52, 0.66, vnoise(wp.xz * 0.012 + vec2(wp.y * 0.004, 0.0)) * 0.8 + vnoise(wp.xz * 0.05) * 0.2) * smoothstep(40.0, 90.0, wp.y);
+    float kD = smoothstep(0.52, 0.66, vnoise(wp.xz * 0.012 + vec2(wp.y * 0.004, 0.0)) * 0.8 + vnoise(wp.xz * 0.05) * 0.2) * smoothstep(40.0, 90.0, hY(wp.y));
     vec3 alb;
     if (kD < 0.02) alb = ptexRock(wp, nr, 0.16, 1.0);
     else if (kD > 0.98) { g_rockVar = 3.0; alb = ptexRock(wp, nr, 0.16, 1.0); g_rockVar = 0.0; }
@@ -681,6 +687,18 @@ void main(){
   if (wetG > 0.01) {
     sc *= 1.0 - 0.3 * wetG;
   }
+  float trod = 0.0;
+  if (fd < 30.0) {   // v1.3.29: footprints in snow and mud
+    vec2 tu = (v_wpos.xz - u_trailO.xy) / u_trailO.z;
+    if (tu.x > 0.0 && tu.y > 0.0 && tu.x < 1.0 && tu.y < 1.0) trod = texture(u_trail, tu).r;
+    if (trod > 0.01) {
+      float lum = dot(sc, vec3(0.333));
+      float sat = max(sc.r, max(sc.g, sc.b)) - min(sc.r, min(sc.g, sc.b));
+      float snowK = smoothstep(0.16, 0.36, lum) * (1.0 - smoothstep(0.08, 0.2, sat));   // bright and grey: snow cover
+      sc = mix(sc, sc * vec3(0.3, 0.37, 0.52), trod * snowK);                            // packed snow: darker, bluer
+      sc = mix(sc, sc * 0.66, trod * (1.0 - snowK) * (0.55 + 0.45 * wetG));              // trodden earth / mud
+    }
+  }
   {  // v1.1.4: frozen puddles: on winter mornings the hollows on trails hold a skin of grey-white ice
     float ice = smoothstep(0.45, 0.7, u_snow) * smoothstep(0.1, 0.6, u_sunDir.x) * (1.0 - smoothstep(30.0, 40.0, fd));
     if (ice > 0.01) {
@@ -788,6 +806,7 @@ in vec3 v_wpos;
 in vec3 v_col;
 in vec3 v_nrm;
 in float v_depth;
+uniform float u_farRing;           // v1.3.31: 1 = the far ring (its own, thinner aerial haze)
 uniform float u_trailMat;          // 1 = trail stonework (stairs, stepping pillars): the rocky-trail photo
 uniform sampler2DArray u_ground;   // photo ground layers (render.cpp)
 out vec4 fragColor;
@@ -796,11 +815,11 @@ void main(){
   vec3 sc = groundShade(v_col, v_wpos, n.y, 0.0);
   if (u_trailMat > 0.5) {
     // same rocky-trail texture as the paths, projected from three sides so step faces and pillar sides tile too
-    vec3 an = abs(n) + 1e-4;
+    vec3 an = pow(abs(n) + 1e-4, vec3(6.0));   // v1.3.41: sharp blend: step faces were a smeared mix of the tread and side projections
     vec3 tw = an / (an.x + an.y + an.z);
-    vec3 t = texture(u_ground, vec3(v_wpos.zy * 0.5, 2.0)).rgb * tw.x + texture(u_ground, vec3(v_wpos.xz * 0.5, 2.0)).rgb * tw.y
-           + texture(u_ground, vec3(v_wpos.xy * 0.5, 2.0)).rgb * tw.z;
-    sc = mix(sc, t * (0.85 + 0.3 * vnoise(v_wpos.xz * 0.13)), 0.9);
+    vec3 t = texture(u_ground, vec3(v_wpos.zy * 0.8, 2.0)).rgb * tw.x + texture(u_ground, vec3(v_wpos.xz * 0.5, 2.0)).rgb * tw.y
+           + texture(u_ground, vec3(v_wpos.xy * 0.8, 2.0)).rgb * tw.z;
+    sc = mix(sc, t * (0.85 + 0.3 * vnoise(v_wpos.xz * 0.13)) * mix(1.0, 0.9 + 0.2 * vnoise(v_wpos.xy * 1.7 + v_wpos.zy * 1.3), 1.0 - tw.y), 0.92);   // riser faces: stone-block mottling
   } else
   sc *= mountainDetail(v_wpos, n.y);
   vec3 nb = groundBump(n, v_wpos, 0.0);
@@ -808,7 +827,7 @@ void main(){
     // rough crags at a distance: two scales of ridged noise bend the normals and shade the clefts, so far
     // ridges read as broken rock instead of smooth low-poly slopes
     float steep = 1.0 - smoothstep(0.55, 0.9, n.y);
-    float k = steep * smoothstep(40.0, 140.0, v_wpos.y);
+    float k = steep * smoothstep(40.0, 140.0, hY(v_wpos.y));
     if (k > 0.01) {
       vec2 p1 = vec2(v_wpos.x + v_wpos.z, v_wpos.y * 1.6) * 0.05;
       vec2 p2 = v_wpos.xz * 0.11 + v_wpos.y * 0.07;
@@ -829,7 +848,7 @@ void main(){
       sc = mix(sc, vec3(0.16, 0.25, 0.06), shelf * 0.75 * ck);   // v1.2: bright green grass on every ledge (limestone cliffs)
     }
   }
-  if (v_wpos.y > 120.0) {
+  if (hY(v_wpos.y) > 120.0) {
     // alpine look: snow clings to gentler faces above the snowline, steep faces show streaked rock
     vec2 sp = vec2(v_wpos.x + v_wpos.z * 0.6, v_wpos.y);
     float gul = vnoise(vec2(sp.x * 0.03, sp.y * 0.004));
@@ -847,7 +866,7 @@ void main(){
     rockc *= mix(0.92, 1.08, band) * mix(vec3(1.0), vec3(1.06, 0.99, 0.9), band);
     vec3 big = texture(u_ptexA, sp * 0.004).rgb * 2.0;
     rockc *= mix(vec3(1.0), big, 0.3);
-    float rocky = smoothstep(165.0, 230.0, v_wpos.y);
+    float rocky = smoothstep(165.0, 230.0, hY(v_wpos.y));
     sc = mix(sc, rockc, rocky * (1.0 - snow) * 0.85);
     sc = mix(sc, vec3(0.86, 0.89, 0.93) * mix(0.92, 1.04, gul), snow);
   }
@@ -855,10 +874,15 @@ void main(){
   vec3 lit = lambert(sc, nb, sh);
   // shaded faces pick up blue sky light, sunlit faces stay warm: gives the peaks depth
   float facing = max(dot(nb, u_sunDir.xyz), 0.0);
-  lit += sc * u_hemiSky.rgb * 0.35 * (1.0 - facing) * smoothstep(100.0, 250.0, v_wpos.y);
+  lit += sc * u_hemiSky.rgb * 0.35 * (1.0 - facing) * smoothstep(100.0, 250.0, hY(v_wpos.y));
   vec3 c = outColor(lit);
   float fg = fogGround(v_wpos, v_depth) * mix(1.0, 0.6, smoothstep(160.0, 380.0, v_wpos.y));
-  c = mix(c, fogTint(v_wpos), fg);
+  if (u_farRing > 0.5) {   // v1.3.31: the great range 3-29 km off: thin high air, blue with distance, the snow still reads
+    float d = length(v_wpos - u_camPos);
+    float thin = (1.0 - exp(-d * 0.00005)) * 0.8 * mix(1.0, 0.75, smoothstep(800.0, 2500.0, v_wpos.y)) + u_rain * 0.2;
+    fg = mix(fg, max(thin, fg * 0.55), smoothstep(2600.0, 7000.0, d));   // meets the near ring's haze at the seam
+  }
+  c = mix(c, fogTint(v_wpos), clamp(fg, 0.0, 1.0));
   fragColor = vec4(c, 1.0);
 }
 )";
@@ -907,7 +931,7 @@ void buildMountainDetail() {
 GLuint g_vao = 0, g_vbo = 0, g_ibo = 0, g_ivbo = 0;
 GLsizei g_indexCount = 0;
 size_t g_icap = 0;
-Mesh g_backdrop;
+Mesh g_backdrop, g_farRing;
 std::vector<float> g_minH[LEVELS], g_maxH[LEVELS];
 int g_nodes[LEVELS];
 float g_range[8];
@@ -1089,6 +1113,7 @@ void init() {
   buildPatchMesh();
   buildBounds();
   g_backdrop = uploadMesh(world::buildBackdrop());
+  { MeshData fr = world::buildFarRing(); if (!fr.idx.empty()) g_farRing = uploadMesh(fr); }
   {
     const int N = 1024;
     glGenTextures(1, &g_gdetTex);
@@ -1142,6 +1167,7 @@ void bakeTile(int i) {
   int tx = i % tiles, tz = i / tiles;
   static const std::string fsB = std::string(GROUND_COMMON) + BAKE_FS;
   Shader& b = render::program("terrainbake", BAKE_VS, fsB.c_str(), "#define GROUND_BAKE\n");
+  b.set1f("u_realHk", world::realMap() ? 0.67f : 0.0f);
   b.set1i("u_height", 1);
   b.set1i("u_color", 2);
   b.set4f("u_grid", GRID_MIN, GRID_STEP, (float)GRID_N, 0);
@@ -1286,6 +1312,7 @@ void gcUpdate(GroundCache& c) {
   static const std::string fsC = std::string(GROUND_COMMON) + TERRAIN_FS;
   Shader& b = c.ratio ? render::program("terraincacheR", BAKE_VS, fsC.c_str(), "#define CACHE_BAKE\n#define CACHE_RATIO\n")
                       : render::program("terraincache", BAKE_VS, fsC.c_str(), "#define CACHE_BAKE\n");
+  b.set1f("u_realHk", world::realMap() ? 0.67f : 0.0f);
   b.set1i("u_height", 1); b.set1i("u_color", 2); b.set1i("u_gdet", 3); b.set1i("u_bake", 4); b.set1i("u_mdet", 5); b.set1i("u_rockMask", 30);
   b.set4f("u_grid", GRID_MIN, GRID_STEP, (float)GRID_N, 0);
   const float TS = c.ts();
@@ -1306,6 +1333,76 @@ void gcUpdate(GroundCache& c) {
   glDepthMask(GL_TRUE);
 }
 
+// ---- v1.3.29: footprints. A 1024 x 1024 mask (3 cm texels) over 32 m round the player; each step the player takes stamps
+// an oval print for the left or right foot, turned with the walking direction. Prints fade over about two minutes
+// (faster when it snows: fresh snow fills them). The ground shader darkens trodden snow (packed, slightly blue) and
+// trodden mud (wetter, darker) where the mask is set. Recentred (the contents shifted) when the player is 8 m from the
+// middle, so the trail behind stays where it was trodden.
+namespace {
+const int TR_N = 1024;
+const float TR_SPAN = 32.0f;
+std::vector<uint8_t> g_tr((size_t)TR_N * TR_N, 0);
+GLuint g_trTex = 0;
+float g_trX0 = 0, g_trZ0 = 0, g_trDist = 0, g_trLastX = 1e9f, g_trLastZ = 1e9f, g_trDecayT = 0;
+int g_trFoot = 0;
+bool g_trDirty = true;
+void trailStamp(float x, float z, float yaw, int foot) {
+  float c = std::cos(yaw), s = std::sin(yaw);
+  float side = foot ? 0.13f : -0.13f;
+  float fx = x + c * side, fz = z - s * side;                     // right vector of heading (sin yaw, cos yaw) is (cos, -sin)
+  const float tx = TR_SPAN / TR_N, L = 0.16f, W = 0.075f;        // half length / half width of a boot print
+  int ci = (int)((fx - g_trX0) / tx), cj = (int)((fz - g_trZ0) / tx), R = (int)(L / tx) + 2;
+  for (int j = cj - R; j <= cj + R; j++)
+    for (int i = ci - R; i <= ci + R; i++) {
+      if (i < 0 || j < 0 || i >= TR_N || j >= TR_N) continue;
+      float wx = g_trX0 + (i + 0.5f) * tx - fx, wz = g_trZ0 + (j + 0.5f) * tx - fz;
+      float a = wx * s + wz * c, b = wx * c - wz * s;              // along / across the heading
+      float q = (a * a) / (L * L) + (b * b) / (W * W);
+      if (q < 1) { uint8_t v = (uint8_t)(255 * std::min(1.0f, (1 - q) * 2.5f)); uint8_t& t = g_tr[(size_t)j * TR_N + i]; t = std::max(t, v); }
+    }
+  g_trDirty = true;
+}
+}  // namespace
+void updateTrail(float px, float pz, float yaw, float dt, bool onGround, float snowFall) {
+  if (std::fabs(px - (g_trX0 + TR_SPAN / 2)) > 8 || std::fabs(pz - (g_trZ0 + TR_SPAN / 2)) > 8 || g_trLastX > 1e8f) {
+    const float tx = TR_SPAN / TR_N;
+    float nx = std::floor((px - TR_SPAN / 2) / tx) * tx, nz = std::floor((pz - TR_SPAN / 2) / tx) * tx;
+    int di = (int)std::lround((nx - g_trX0) / tx), dj = (int)std::lround((nz - g_trZ0) / tx);
+    std::vector<uint8_t> n((size_t)TR_N * TR_N, 0);
+    if (g_trLastX < 1e8f)
+      for (int j = 0; j < TR_N; j++) for (int i = 0; i < TR_N; i++) { int oi = i + di, oj = j + dj; if (oi >= 0 && oj >= 0 && oi < TR_N && oj < TR_N) n[(size_t)j * TR_N + i] = g_tr[(size_t)oj * TR_N + oi]; }
+    g_tr.swap(n); g_trX0 = nx; g_trZ0 = nz; g_trDirty = true;
+    if (g_trLastX > 1e8f) { g_trLastX = px; g_trLastZ = pz; }
+  }
+  float mv = hypot2(px - g_trLastX, pz - g_trLastZ);
+  g_trLastX = px; g_trLastZ = pz;
+  if (mv < 3.0f && onGround) { g_trDist += mv; if (g_trDist > 0.62f) { g_trDist = 0; trailStamp(px, pz, yaw, g_trFoot); g_trFoot ^= 1; } }
+  g_trDecayT += dt * (1.0f + 4.0f * snowFall);
+  if (g_trDecayT > 1.0f) {   // ~2 minutes from a fresh print to nothing
+    g_trDecayT = 0;
+    for (auto& v : g_tr) if (v) v = (uint8_t)std::max(0, (int)v - 2);
+    g_trDirty = true;
+  }
+}
+static void bindTrail(Shader& s) {
+  if (!g_trTex) {
+    glGenTextures(1, &g_trTex);
+    glBindTexture(GL_TEXTURE_2D, g_trTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, TR_N, TR_N, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    g_trDirty = true;
+  }
+  glActiveTexture(GL_TEXTURE0 + 43);
+  glBindTexture(GL_TEXTURE_2D, g_trTex);
+  if (g_trDirty) { glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, TR_N, TR_N, GL_RED, GL_UNSIGNED_BYTE, g_tr.data()); g_trDirty = false; }
+  glActiveTexture(GL_TEXTURE0);
+  s.set1i("u_trail", 43);
+  s.set3f("u_trailO", g_trX0, g_trZ0, TR_SPAN);
+}
+
 void draw() {
   updateBake();
   if (!g_mdetTex) buildMountainDetail();  // needs the rock texture, which exists once shadows are bound
@@ -1318,11 +1415,13 @@ void draw() {
     static const std::string fsT = std::string(GROUND_COMMON) + TERRAIN_FS;
     static const std::string vsT = std::string(GROUND_COMMON) + TERRAIN_VS;
     Shader& s = render::program("terrain", vsT.c_str(), fsT.c_str());
+  s.set1f("u_realHk", world::realMap() ? 0.67f : 0.0f);
     s.set1i("u_height", 1);
     s.set1i("u_color", 2);
     s.set1i("u_bake", 4);
     s.set1i("u_gdet", 3);
     s.set1i("u_mdet", 5);
+    bindTrail(s);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, g_gdetTex);
     glActiveTexture(GL_TEXTURE5);
@@ -1387,7 +1486,11 @@ void drawGroundMesh(const Mesh& m, bool trail) {
   if (!m.valid()) return;
   static const std::string fsM = std::string(GROUND_COMMON) + MESH_FS;
   Shader& g = render::program("groundmesh", MESH_VS, fsM.c_str());
+  g.set1f("u_realHk", world::realMap() ? 0.67f : 0.0f);
   g.set1f("u_trailMat", trail ? 1.0f : 0.0f);
+  g.set1f("u_farRing", &m == &g_farRing ? 1.0f : 0.0f);
+  // the mountain rings carry their own snow and rock colours (from the real heights): keep the shader's height bands off them
+  if (world::realMap()) g.set1f("u_realHk", (&m == &g_farRing || &m == &g_backdrop) ? 0.97f : 0.67f);
   g.set1i("u_gdet", 3);
   glActiveTexture(GL_TEXTURE3);
   glBindTexture(GL_TEXTURE_2D, g_gdetTex);
@@ -1395,10 +1498,24 @@ void drawGroundMesh(const Mesh& m, bool trail) {
   m.draw();
 }
 
+// v1.3.31: the far ring lies beyond the far plane: drawn after the sky with depth clamping, no depth writes, so it
+// shows only where the sky is (anything nearer has already written depth)
+void drawFar() {
+  if (!g_farRing.valid()) return;
+  glEnable(GL_DEPTH_CLAMP);
+  glDepthMask(GL_FALSE);
+  glDepthFunc(GL_LEQUAL);
+  drawGroundMesh(g_farRing);
+  glDepthFunc(GL_LESS);
+  glDepthMask(GL_TRUE);
+  glDisable(GL_DEPTH_CLAMP);
+}
+
 void shutdown() {
   g_heightTex.destroy();
   g_colorTex.destroy();
   g_backdrop.destroy();
+  g_farRing.destroy();
 }
 
 }  // namespace terrain_render

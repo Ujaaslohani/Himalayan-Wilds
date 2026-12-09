@@ -37,6 +37,7 @@ void main(){
 )";
 
 const char* WATER_VS = R"(
+uniform float u_lift;
 in vec3 a_pos;
 in vec4 a_col;
 in vec4 a_nrm;
@@ -50,6 +51,9 @@ void main(){
   v_tan = a_nrm.xy;
   vec4 vp = u_view * vec4(a_pos, 1.0);
   v_depth = -vp.z;
+  // v1.3.32 streams: drawn pulled 1.5% of the way toward the eye. A 3 m channel is finer than the distant ground
+  // mesh (which steps 5-20 m there), so far off the coarse ground used to bury it in pieces
+  vp.xyz *= 1.0 - u_lift * clamp(0.015 + 0.0 * vp.z, 0.0, 0.02);
   gl_Position = u_proj * vp;
 }
 )";
@@ -72,7 +76,7 @@ float ripples(vec2 p, float t){
   return vnoise(p * 1.7) * 0.55 + vnoise(p * 4.1 + vec2(4.3, -t * 0.7)) * 0.45;
 }
 void main(){
-  float t = u_clock * (1.0 - 0.75 * u_ice);
+  float t = mod(u_clock, 600.0) * (1.0 - 0.75 * u_ice);
   float depth = clamp(v_flow.z, 0.0, 1.6);
   float rapid = v_flow.w;
   vec2 tg = normalize(v_tan + vec2(1e-5));
@@ -116,7 +120,7 @@ void main(){
         vec2 c = cell + 0.25 + 0.5 * vec2(fract(h * 13.1), fract(h * 7.7));
         vec2 dv = q - c;
         float r = length(dv);
-        float age = fract(u_clock * (1.3 + 0.6 * h) + h);
+        float age = fract(mod(u_clock, 600.0) * (1.3 + 0.6 * h) + h);
         float R = age * 0.55;
         float ring = exp(-pow((r - R) * 18.0, 2.0)) * (1.0 - age) * step(h, 0.35 + 0.6 * u_rain);
         rg += dv / max(r, 1e-3) * ring * sin((r - R) * 40.0);
@@ -308,11 +312,11 @@ void main(){
   float u = v_f.x, m = v_f.y, part = v_f.z, drop = v_f.w;
   float speed = part < 0.5 ? 1.2 : part < 2.5 ? 5.5 : 9.0;           // m/s: stream, cascade, free fall
   float stretch = part < 0.5 ? 1.0 : 4.0;
-  float y = (m - u_clock * speed) / stretch;
+  float y = (m - mod(u_clock, 600.0) * speed) / stretch;
   // long vertical streaks (ropes of water), finer streaks over them, and slow lumps of aerated foam
   float ropes = vnoise(vec2(u * 60.0, y * 0.9));
   float fine = vnoise(vec2(u * 150.0 + 5.0, y * 2.6));
-  float lumps = vnoise(vec2(u * 20.0 + 11.0, (m - u_clock * speed * 0.8) * 0.35));
+  float lumps = vnoise(vec2(u * 20.0 + 11.0, (m - mod(u_clock, 600.0) * speed * 0.8) * 0.35));
   float aer = clamp(ropes * 0.55 + fine * 0.3 + lumps * 0.35 - 0.15, 0.0, 1.0);
   if (part < 0.5) aer *= 0.35;                                        // the stream on top is mostly clear
   vec3 deep = vec3(0.12, 0.22, 0.25), foam = vec3(0.78, 0.82, 0.85);
@@ -343,7 +347,7 @@ out vec4 fragColor;
 void main(){
   vec2 p = v_wpos.xz - u_center.xz;
   float r = length(p);
-  float ring = vnoise(vec2(atan(p.y, p.x) * 4.0, r * 1.6 - u_clock * 1.8));
+  float ring = vnoise(vec2(atan(p.y, p.x) * 4.0, r * 1.6 - mod(u_clock, 600.0) * 1.8));
   float foam = smoothstep(0.35, 0.8, ring) * (1.0 - smoothstep(1.5, 5.5, r));
   vec3 col = vec3(0.97) * clamp(0.18 + 0.82 * u_daylight, 0.0, 1.0);
   col = mix(col, fogTint(v_wpos), fogObject(v_wpos, v_depth));
@@ -359,7 +363,7 @@ out float v_a;
 out float v_sun;
 void main(){
   vec3 sd = a_pos;
-  float t = fract(sd.x + u_clock * (0.18 + sd.y * 0.22));
+  float t = fract(sd.x + mod(u_clock, 600.0) * (0.18 + sd.y * 0.22));
   float big = step(0.7, sd.z);
   vec3 side = normalize(cross(vec3(0.0, 1.0, 0.0), u_dir));
   vec3 p = u_origin + side * (sd.y - 0.5) * 14.0 * (0.4 + t) + vec3(0.0, t * mix(3.0, 8.0, big), 0.0) + u_dir * (2.0 + (sd.z - 0.5) * 6.0 + t * 2.0);
@@ -386,7 +390,7 @@ void main(){
 }
 )";
 
-Mesh g_river, g_lakes, g_fall, g_pool;
+Mesh g_river, g_lakes, g_fall, g_pool, g_streams;
 GLuint g_sprayVao = 0, g_sprayVbo = 0;
 Vec3 g_poolCenter, g_fallDir;
 
@@ -437,9 +441,28 @@ void buildRiver() {
     float nx = -tz, nz = tx;
     float hw = R.hw[i] + 6.0f;  // banks are ragged (bankNoise): cover the widest inlets
     float wy = R.wy[i];
+    // v1.3.36: on a tight bend the inner half of this wide ribbon reached past the bend's centre, so its rows
+    // crossed and folded into a fan of stretched triangles (the streaky wedge across the river). The inner half
+    // is now squeezed to 70% of the local turning radius; the outer half keeps its full width.
+    float innerK = 1.0f, innerSide = 0.0f;
+    {
+      size_t a2 = i >= 3 ? i - 3 : 0, b2 = std::min(n - 1, i + 3);
+      if (b2 > a2 + 1) {
+        float t0x = R.pts[i][0] - R.pts[a2][0], t0z = R.pts[i][1] - R.pts[a2][1], t1x = R.pts[b2][0] - R.pts[i][0], t1z = R.pts[b2][1] - R.pts[i][1];
+        float l0 = hypot2(t0x, t0z), l1 = hypot2(t1x, t1z);
+        if (l0 > 1e-3f && l1 > 1e-3f) {
+          t0x /= l0; t0z /= l0; t1x /= l1; t1z /= l1;
+          float ang = std::acos(clampf(t0x * t1x + t0z * t1z, -1.0f, 1.0f));
+          float rc = 0.5f * (l0 + l1) / std::max(ang, 1e-4f);
+          innerSide = ((t1x - t0x) * nx + (t1z - t0z) * nz) > 0 ? 1.0f : -1.0f;
+          innerK = std::min(1.0f, 0.7f * rc / hw);
+        }
+      }
+    }
     for (int k = 0; k <= ACROSS; k++) {
       float u = -1 + 2.0f * k / ACROSS;
-      float x = R.pts[i][0] + nx * u * hw, z = R.pts[i][1] + nz * u * hw;
+      float uo = u * innerSide > 0 ? u * innerK : u;
+      float x = R.pts[i][0] + nx * uo * hw, z = R.pts[i][1] + nz * uo * hw;
       RiverHit q = world::riverQuery(x, z);
       float y = q.d < 1e8f ? q.wy : wy;
       float depth = y - world::getTerrainHeight(x, z);
@@ -452,6 +475,45 @@ void buildRiver() {
     rows++;
   }
   g_river = uploadW(v, idx);
+  v.clear(); idx.clear();
+  // v1.3.31: the side streams, same water (narrow ribbons, white where steep), level from each stream's own course
+  for (const River& S : world::STREAMS) {
+    int srows = 0;
+    const int AC = 4;
+    // v1.3.32: the level is set from the built ground in world::buildRiver and the gully is cut to it; here the water
+    // only breaks where a trail crosses (it runs under it)
+    size_t n = S.pts.size();
+    const std::vector<float>& sm = S.wy;
+    for (size_t i = 0; i < n; i++) {
+      size_t a = i > 0 ? i - 1 : 0, b = std::min(S.pts.size() - 1, i + 1);
+      float tx = S.pts[b][0] - S.pts[a][0], tz = S.pts[b][1] - S.pts[a][1], l = hypot2(tx, tz);
+      if (l < 1e-5f) continue;
+      tx /= l; tz /= l;
+      float nx = -tz, nz = tx, hw = S.hw[i] + 0.3f;
+      {  // v1.3.36: the ribbon ends where it meets the river. Run on across the river it laid a second, steep
+         // white-water sheet over it: the streaky fan in the middle of the river
+        RiverHit rq = world::riverQuery(S.pts[i][0], S.pts[i][1]);
+        if (rq.d < 1e8f && rq.d < rq.hw + 1.0f) { srows = 0; continue; }
+      }
+      for (int k = 0; k <= AC; k++) {
+        float u = -1 + 2.0f * k / AC, x = S.pts[i][0] + nx * u * hw, z = S.pts[i][1] + nz * u * hw;
+        float drop = i + 1 < n ? std::max(0.0f, sm[i] - sm[i + 1]) / 2.0f : 0.0f;   // steep run: white water
+        // v1.3.32: never more than a hand's depth above the ground under it (no sheet floating over a hollow or a ford)
+        float wl = std::min(sm[i], world::getTerrainHeight(x, z) + 0.22f);
+        wl = std::min(wl, world::getTerrainHeight(S.pts[i][0], S.pts[i][1]) + 0.3f);
+        if (std::fabs(u) < 0.7f) wl = std::max(wl, world::getTerrainHeight(x, z) + 0.07f);   // and never under it mid-stream (steep runs: the 2.4 m ground grid rides over the bed between its points)
+        v.push_back({{x, wl, z}, {S.cum[i], u * hw, std::max(0.45f, wl - world::getTerrainHeight(x, z)) * (std::fabs(u) > 0.99f ? 0.3f : 1.0f),   // v1.3.32: read as water, not a see-through film (soft only at the very edge)
+          clampf(std::max(S.rapid[i], 0.3f) + drop * 3.0f, 0.0f, 1.0f)}, {tx, tz}});
+      }
+      if (srows > 0) {
+        uint32_t r1 = (uint32_t)(v.size() - (AC + 1)), r0 = r1 - (AC + 1);
+        for (int k = 0; k < AC; k++) idx.insert(idx.end(), {r0 + k, r0 + k + 1, r1 + k, r0 + k + 1, r1 + k + 1, r1 + k});
+      }
+      srows++;
+    }
+  }
+  g_streams.destroy();
+  if (!idx.empty()) g_streams = uploadW(v, idx);
 }
 
 void buildLakes() {
@@ -492,7 +554,7 @@ CaveFrame g_cave;
 void buildFall() {
   const River& R = world::RIVER;
   float hx = R.head[0], hz = R.head[1];
-  float dirx = 0.08f, dirz = -1.0f;   // into the cliff
+  float dirx = world::FALL_DIR[0], dirz = world::FALL_DIR[1];   // into the cliff
   float dl = hypot2(dirx, dirz);
   dirx /= dl; dirz /= dl;
   float sx = -dirz, sz = dirx;
@@ -616,7 +678,9 @@ void draw() {
     s.set1i("u_rockM", 30); s.set1f("u_rockOn", rm ? 1.0f : 0.0f);
   }
   s.set1f("u_lake", 0);
+  s.set1f("u_lift", 0);
   g_river.draw();
+  if (g_streams.valid()) { s.set1f("u_lift", 1); g_streams.draw(); s.set1f("u_lift", 0); }
   s.set1f("u_lake", 1);
   g_lakes.draw();
   Vec3 fc = (g_fall.bmin + g_fall.bmax) * 0.5f;
@@ -690,6 +754,7 @@ void drawParticles() {
 
 void shutdown() {
   g_river.destroy();
+  g_streams.destroy();
   g_lakes.destroy();
   g_fall.destroy();
   g_pool.destroy();

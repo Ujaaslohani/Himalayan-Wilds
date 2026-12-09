@@ -11,6 +11,7 @@
 #include "../render/water.h"
 #include "../models/shape.h"
 #include "../models/houses.h"
+#include "../models/models.h"
 #include "../audio/audio.h"
 #include <cmath>
 #include <cstdio>
@@ -39,6 +40,10 @@ void put(Shader& s, float x, float y, float z, float yaw, float sc) {
 }
 int hour() { return (int)std::floor(E.time) % 24; }
 
+Mesh g_thach;   // v1.3.31 shepherds' summer camp (real map)
+// v1.3.34: wall lines of the ruin and the thach in their local frames, for walking collision
+struct Seg { float x0, z0, x1, z1; };
+std::vector<Seg> g_ruinSeg, g_thachSeg;
 Mesh g_drop, g_print, g_bell, g_cave, g_caveDeco, g_bowM, g_mani, g_ruin, g_poppy, g_flags, g_relic;
 CaveFrame g_cf;
 Shape g_caveFloorShape;
@@ -330,6 +335,7 @@ void buildMeshes() {
     const char* ST[5] = {"#77726a", "#7f7a71", "#6f6a62", "#86817a", "#6a655d"};
     // one wall from (x0,z0) to (x1,z1), up to h metres, its top broken away unevenly
     auto wall = [&](float x0, float z0, float x1, float z1, float h, float keep) {
+      if (h > 0.5f) g_ruinSeg.push_back({x0, z0, x1, z1});
       float dx = x1 - x0, dz = z1 - z0, L = hypot2(dx, dz), yaw = std::atan2(dx, dz) - PI * 0.5f;
       float ux = dx / L, uz = dz / L;
       for (float y = 0.0f; y < h; y += 0.3f) {
@@ -368,6 +374,7 @@ void buildMeshes() {
     wall(-11, 3, -4, 6, 0.9f, 0.5f);   // a terrace wall
     // the broken chorten: whitewash flaking off its stone, the spire fallen beside it
     r.box("#cfc9bf", {10, 0.4f, 3}, {1.8f, 0.8f, 1.8f});
+    g_ruinSeg.push_back({9.1f, 2.1f, 10.9f, 2.1f}); g_ruinSeg.push_back({10.9f, 2.1f, 10.9f, 3.9f}); g_ruinSeg.push_back({10.9f, 3.9f, 9.1f, 3.9f}); g_ruinSeg.push_back({9.1f, 3.9f, 9.1f, 2.1f});
     r.box("#c4bdb2", {10, 1.05f, 3}, {1.35f, 0.5f, 1.35f});
     r.box("#d1cbc1", {10, 1.45f, 3}, {1.0f, 0.3f, 1.0f});
     r.ball("#c9c2b7", {10, 1.85f, 3}, {0.55f, 0.45f, 0.55f}, {0, 0, 0}, 1);
@@ -381,6 +388,46 @@ void buildMeshes() {
     r.box("#5b4632", {-1.5f, 1.8f, 2.6f}, {0.12f, 3.6f, 0.12f}, {0.08f, 0, 0.04f});
     for (int i = 0; i < 3; i++) r.box("#9a958c", {-1.32f, 3.0f - i * 0.4f, 2.6f}, {0.3f, 0.26f, 0.02f}, {0, 0, 0.3f});
     g_ruin = uploadMesh(r.build(false));
+  }
+  {  // v1.3.31 a thach: the shepherds' summer camp on a high meadow. Dry-stone hut under a slate roof, a stone pen, a
+     // cold fire ring and a prayer-flag pole. Local +z is the door side.
+    Shape t;
+    std::uint32_t seed = 4021;
+    auto R = [&](float a, float b) { seed = seed * 1664525u + 1013904223u; return a + (b - a) * ((seed >> 8) & 0xffff) / 65535.0f; };
+    const char* ST[4] = {"#7b756b", "#8a8478", "#6b665e", "#958e82"};
+    auto wall = [&](float x0, float z0, float x1, float z1, float h) {
+      g_thachSeg.push_back({x0, z0, x1, z1});
+      float L = hypot2(x1 - x0, z1 - z0), yaw = std::atan2(x1 - x0, z1 - z0);
+      for (float y = 0; y < h; y += 0.26f)
+        for (float s = 0; s < L; ) {
+          float len = R(0.35f, 0.7f); if (s + len > L) len = L - s;
+          float m = (s + len * 0.5f) / L;
+          t.box(ST[(int)R(0, 3.99f)], {x0 + (x1 - x0) * m, y + 0.13f, z0 + (z1 - z0) * m}, {0.5f, R(0.22f, 0.28f), len - 0.02f}, {R(-0.03f, 0.03f), yaw, R(-0.03f, 0.03f)});
+          s += len;
+        }
+    };
+    wall(-2.2f, -1.8f, 2.2f, -1.8f, 1.9f);     // back
+    wall(-2.2f, -1.8f, -2.2f, 1.8f, 1.9f);     // sides
+    wall(2.2f, -1.8f, 2.2f, 1.8f, 1.9f);
+    wall(-2.2f, 1.8f, -0.5f, 1.8f, 1.9f);      // front, door gap
+    wall(0.5f, 1.8f, 2.2f, 1.8f, 1.9f);
+    for (int i = 0; i < 2; i++)                // slate roof, two pitches
+      t.box("#4e4a45", {0, 2.25f, (i ? 1.0f : -1.0f)}, {5.0f, 0.12f, 2.3f}, {(i ? -0.32f : 0.32f), 0, 0});
+    t.box("#3d2b1c", {0, 2.62f, 0}, {5.1f, 0.14f, 0.16f});   // ridge beam
+    for (int k = 0; k < 21; k++) {
+      float a0 = 0.4f + k * (TAU - 0.9f) / 22, a1 = 0.4f + (k + 1) * (TAU - 0.9f) / 22;
+      g_thachSeg.push_back({6.5f + std::cos(a0) * 4.2f, 1.0f + std::sin(a0) * 4.2f, 6.5f + std::cos(a1) * 4.2f, 1.0f + std::sin(a1) * 4.2f});
+    }
+    for (int k = 0; k < 22; k++) {             // the pen: a ring of low stone wall beside the hut, open to the meadow
+      float a = 0.4f + k * (TAU - 0.9f) / 22, cx = 6.5f, cz = 1.0f;
+      t.box(ST[k % 4], {cx + std::cos(a) * 4.2f, 0.35f, cz + std::sin(a) * 4.2f}, {0.5f, 0.7f, 1.25f}, {0, -a, R(-0.05f, 0.05f)});
+    }
+    for (int k = 0; k < 8; k++) { float a = k * TAU / 8; t.box(ST[k % 4], {-1.0f + std::cos(a) * 0.55f, 0.1f, 4.2f + std::sin(a) * 0.55f}, {0.28f, 0.2f, 0.22f}, {0, a, 0}); }   // fire ring
+    t.box("#1f1a15", {-1.0f, 0.03f, 4.2f}, {0.7f, 0.04f, 0.7f});
+    t.box("#5b4632", {-3.2f, 2.0f, 2.6f}, {0.12f, 4.0f, 0.12f});   // flag pole
+    const char* FL[5] = {"#2563eb", "#f8fafc", "#dc2626", "#16a34a", "#facc15"};
+    for (int i = 0; i < 5; i++) t.box(FL[i], {-3.0f, 3.7f - i * 0.36f, 2.6f}, {0.34f, 0.28f, 0.02f}, {0, 0, 0.25f});
+    g_thach = uploadMesh(t.build(false));
   }
   Shape p;  // Himalayan blue poppy clump
   p.tube("#4d7c0f", {0, 0.3f, 0}, 0.012f, 0.015f, 0.6f, 4);
@@ -485,9 +532,44 @@ void drawStatic(bool shadow) {
   if (g_top) one(SeasonKind::Build, g_bellS, g_bell, 3, 220);
   for (auto& m : g_maniS) one(SeasonKind::Build, m, g_mani, 1.2f, 120);
   for (auto& br : g_bridges) one(SeasonKind::Build, Spot{br.x, br.deck, br.z, br.yaw}, br.mesh, br.len * 0.6f, 260);
+  for (const world::Poi& q : world::POIS) {   // v1.3.31 real map: ruined hamlets, shepherds' camps, cairns at trail forks
+    if (q.kind == "hamlet") one(SeasonKind::Build, Spot{q.x, q.y - 0.05f, q.z, q.yaw}, g_ruin, 16, 260);
+    else if (q.kind == "thach") one(SeasonKind::Build, Spot{q.x, q.y - 0.05f, q.z, q.yaw}, g_thach, 9, 240);
+    else if (q.kind == "cairn") one(SeasonKind::Build, Spot{q.x, q.y - 0.05f, q.z, q.yaw}, const_cast<Mesh&>(models::cairn()), 1.5f, 140);
+  }
 }
 
 }  // namespace
+
+// v1.3.34: walls of the real map's ruins and shepherds' huts, and cairns, stop the player and the villagers
+void resolvePoiCollision(float& px, float& pz, float radius) {
+  for (const world::Poi& q : world::POIS) {
+    float dx = px - q.x, dz = pz - q.z;
+    if (dx * dx + dz * dz > 22.0f * 22.0f) continue;
+    if (q.kind == "cairn") {
+      float d = std::sqrt(dx * dx + dz * dz), r = 0.7f + radius;
+      if (d < r && d > 1e-4f) { px = q.x + dx / d * r; pz = q.z + dz / d * r; }
+      continue;
+    }
+    const std::vector<Seg>* S = q.kind == "hamlet" ? &g_ruinSeg : q.kind == "thach" ? &g_thachSeg : nullptr;
+    if (!S) continue;
+    float c = std::cos(q.yaw), s = std::sin(q.yaw);
+    float lx = dx * c - dz * s, lz = dx * s + dz * c;   // into the mesh's frame
+    const float half = 0.27f + radius;                  // wall half-thickness + body
+    for (const Seg& g : *S) {
+      float ex = g.x1 - g.x0, ez = g.z1 - g.z0, L2 = ex * ex + ez * ez;
+      if (L2 < 1e-6f) continue;
+      float t = clampf(((lx - g.x0) * ex + (lz - g.z0) * ez) / L2, 0.0f, 1.0f);
+      float cx = g.x0 + ex * t, cz = g.z0 + ez * t, ox = lx - cx, oz = lz - cz, d2 = ox * ox + oz * oz;
+      if (d2 < half * half) {
+        float d = std::sqrt(std::max(d2, 1e-8f));
+        if (d2 < 1e-8f) { ox = -ez; oz = ex; d = std::sqrt(L2); }
+        lx = cx + ox / d * half; lz = cz + oz / d * half;
+      }
+    }
+    px = q.x + lx * c + lz * s; pz = q.z - lx * s + lz * c;   // back to the world
+  }
+}
 
 // the cave: punch the mouth out of the depth buffer (after the terrain is drawn), then draw the tunnel through it
 const char* PUNCH_VS = R"(

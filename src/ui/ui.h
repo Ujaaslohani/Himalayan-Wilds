@@ -18,6 +18,8 @@ struct Rect {
 
 uint32_t rgba(const char* hex, float alpha = 1);
 uint32_t withAlpha(uint32_t c, float a);
+size_t vertMark();                       // v1.3.34: fade what is drawn after a mark
+void fadeFrom(size_t mark, float a);
 
 bool init();
 void shutdown();

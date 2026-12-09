@@ -90,6 +90,11 @@ extern River RIVER;
 extern P2 BRIDGE_SITE;
 extern float BRIDGE_ROT;
 extern P2 FORD_SITE;
+extern P2 FALL_DIR;                                   // from the river head into the cliff the falls come over
+struct Poi { std::string kind, name; float x, z, y, yaw; };   // v1.3.31 real map: ruined hamlets, shepherds' camps, cairns
+extern std::vector<Poi> POIS;
+extern std::vector<River> STREAMS;                    // v1.3.31: side streams (narrow, shallow; carved into gullies)
+bool realMap();
 
 void generate();
 const std::vector<float>& heightGrid();
@@ -104,6 +109,7 @@ float mountainFactor(float x, float z);
 float forestDensity(float x, float z);
 RiverHit riverQuery(float x, float z);
 float riverMask(float x, float z);
+float streamDist(float x, float z, float* wy = nullptr, float* hw = nullptr);   // distance to the nearest side stream's centre
 float waterHeightAt(float x, float z);
 int lakeAt(float x, float z, float margin = 0);
 float lakeDist(const Lake& L, float x, float z);  // distance with a ragged shoreline (shore at L.r)
@@ -118,6 +124,7 @@ const Gap* gapAt(float x, float z, float feet);
 Color terrainColor(float x, float z, float h, float normalY);
 std::vector<std::vector<Vec3>> fenceLines();
 MeshData buildBackdrop();
+MeshData buildFarRing();   // v1.3.31 real map: the range on the horizon, 2.5-29 km (empty on the old map)
 float terrainHeightRaw(float x, float z);
 float naturalHeightAt(float x, float z);
 }  // namespace world

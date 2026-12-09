@@ -244,6 +244,7 @@ void loadSettings() {
       else if (k == "fxaa") s.fxaa = bv;
       else if (k == "edge_upscale") s.edgeUpscale = bv;
       else if (k == "hud") s.hudOn = bv;
+      else if (k == "hud_minimal") s.minimalHud = bv;
       else if (k == "hud_hide") s.hudHide = (uint32_t)std::strtoul(v.c_str(), nullptr, 10);
       else if (k.rfind("key_", 0) == 0) {
         for (int i = 0; i < BIND_COUNT; i++) {
@@ -459,7 +460,7 @@ bool saveSettings() {
   std::string out = b;
   out += std::string("\n[detail]\n; surface detail: high (parallax relief on ground and rocks within ~10 m), medium (~5 m) or low (off, ~1-3 ms faster on entry-level cards)\nsurface_detail = ") + (s.surfaceFx == 0 ? "low" : s.surfaceFx == 1 ? "medium" : "high") + "\n";
   char hb[128];
-  std::snprintf(hb, sizeof hb, "\n[hud]\nhud = %s\n; hidden HUD pieces (bit mask, set from Options > HUD)\nhud_hide = %u\n", s.hudOn ? "true" : "false", s.hudHide);
+  std::snprintf(hb, sizeof hb, "\n[hud]\nhud = %s\nhud_minimal = %s\n; hidden HUD pieces (bit mask, set from Options > HUD)\nhud_hide = %u\n", s.hudOn ? "true" : "false", s.minimalHud ? "true" : "false", s.hudHide);
   out += hb;
   out += "\n[controls]\n; physical key codes (GLFW); set from Options > Controls, removed lines fall back to the default\n";
   for (int i = 0; i < BIND_COUNT; i++) {

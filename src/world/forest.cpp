@@ -77,6 +77,11 @@ struct CellCache {
 CellCache g_workCache, g_mainCache;
 
 std::vector<Blocker> g_blockers;
+// v1.3.32: the temple courtyards (on the old map their summits lay above the tree line; the real ridges don't)
+bool shrineNear(float x, float z) {
+  for (const auto& sh : world::SHRINES) { float dx = x - sh.x, dz = z - sh.z; if (dx * dx + dz * dz < 26.0f * 26.0f) return true; }
+  return false;
+}
 
 bool blocked(float x, float z, const std::vector<Blocker>& list = g_blockers) {
   for (const Blocker& b : list) {
@@ -115,6 +120,12 @@ const float BIOME_MUL[4][B_COUNT] = {
 // density multiplier for a layer at (x, z), and which biome's mix to draw from (-1 = the first valley's)
 float biomeFlora(int layer, float x, float z, int& biome) {
   biome = -1;
+  if (world::realMap()) {   // v1.3.31: real map: rock fields on the steep ground and under the cliff bands, a few boulders elsewhere
+    if (layer != L_ROCK) return 1;
+    float sl = world::slopeAt(x, z);
+    float field = sstep(fbm(x * 0.01f + 7, z * 0.01f - 2, 2, 983), 0.15f, 0.45f);   // scattered boulder fields
+    return 0.5f + 1.0f * sstep(sl, 0.35f, 0.75f) + 0.9f * field * (1 - world::forestDensity(x, z));   // (v1.3.31b: was up to 5x: 4M triangles on a cliff band)
+  }
   if (world::outerWeight(x, z) <= 0) return 1;
   float bw[B_COUNT], ow = 0, mul = 0;
   world::biomeWeights(x, z, bw);
@@ -269,15 +280,15 @@ const std::vector<Item>& getCell(CellCache& C, int layer, int cx, int cz) {
         static const int V2[8] = {8, 9, 10, 11, -1, 12, -1, 13};
         if (V2[fi] >= 0 && (size_t)V2[fi] < L.files.size()) fi = (size_t)V2[fi];
       }
-      if (layer == L_ROCK && L.files[fi].first.rfind("Rock", 0) != 0 && std::fmod(pick * 7.31f, 1.0f) < 0.5f) continue;   // half the stumps and logs again (v0.9.76)
-      if (layer == L_ROCK && L.files[fi].first.rfind("Rock", 0) != 0) {  // stumps and logs only where trees grow
-        if (world::forestDensity(x, z) < 0.3f || world::slopeAt(x, z) > 0.6f) fi = (size_t)(pick * 4) % 4;
+      if (layer == L_ROCK && L.files[fi].first.rfind("Rock", 0) != 0 && std::fmod(pick * 7.31f, 1.0f) < 0.85f) continue;   // v1.3.31: 85% fewer stumps and logs (was half)
+      if (layer == L_ROCK && L.files[fi].first.rfind("Rock", 0) != 0) {  // stumps and logs only inside the woods
+        if (world::forestDensity(x, z) < 0.55f || world::slopeAt(x, z) > 0.6f) fi = (size_t)(pick * 4) % 4;
         else scl = 0.75f + sc * 0.5f;
       }
       if (layer == L_ROCK && L.files[fi].first.rfind("Rock", 0) == 0) {
         // outcrops: on steep ground the rock breaks through the slope as big slabs and crags, bedded into the hillside
         float sl = world::slopeAt(x, z);
-        if (sl > 0.42f && keep > 0.35f && y < 90.0f) {           // not on the high mountain faces: there they just jut out
+        if (sl > 0.42f && keep > 0.35f && (y < 90.0f || world::realMap())) {           // not on the high mountain faces: there they just jut out
           float k = std::min(1.0f, (sl - 0.42f) * 2.5f);
           if (pick > 0.4f) fi = 1 + (size_t)(rot * 2) % 2;      // mostly slabs and jagged rock
           scl *= 1.0f + k * (0.5f + 0.8f * sc);
@@ -299,6 +310,7 @@ const std::vector<Item>& getCell(CellCache& C, int layer, int cx, int cz) {
         y = world::getTerrainHeight(x, z) - scl * 0.35f;
       }
       if (layer == L_ROCK && spare) {     // deadwood on the forest floor: stumps, broken stumps, fallen logs
+        if (std::fmod(pick * 5.17f, 1.0f) < 0.75f || world::forestDensity(x, z) < 0.5f) continue;   // v1.3.31: a quarter as many, woods only
         fi = 4 + (size_t)(pick * 2.999f);
         scl = 0.75f + 0.55f * sc;
         y = world::getTerrainHeight(x, z);
@@ -515,11 +527,12 @@ void defineLayers() {
   LAYERS.clear();
   LAYERS.push_back({L_GRASS, 101, {{"proc:lush", 0.5f}, {"proc:dry", 0.36f}, {"proc:bloom", 0.14f}}, 22,
                     [](float x, float z, float h) -> float {
+                      if (world::realMap()) { if (shrineNear(x, z)) return 0; h = std::min(h, 60.0f); }   // v1.3.31 real map: forested to the tops (all of it lies below the real treeline); v1.3.32: nothing grows in the temples
                       if (h < -0.7f || h > 96 || world::slopeAt(x, z) > 0.9f || world::nearRoute(x, z) < 3.4f) return 0;
                       if (world::riverMask(x, z) > 0.6f || world::lakeAt(x, z) >= 0) return 0;
                       float village = clampf((hypot2(x, z) - 6) / 6, 0, 1);
                       float stony = 1 - 0.85f * sstep(rockMaskAt(x, z), 0.25f, 0.7f);   // grit and stones round the rocks: tufts only
-                      float shadeK = 1 - 0.4f * sstep(world::forestDensity(x, z), 0.55f, 0.85f);   // v0.9.93: grass thins under a closed canopy
+                      float shadeK = world::realMap() ? 1 - 0.7f * sstep(world::forestDensity(x, z), 0.35f, 0.8f) : 1 - 0.4f * sstep(world::forestDensity(x, z), 0.55f, 0.85f);   // v0.9.93: grass thins under a closed canopy (v1.3.34 real map: much more - forest floors are mostly bare, and it was ~10 ms of GPU in the woods)
                       return (1 - world::pathMask(x, z)) * village * stony * shadeK;
                     },
                     0.75f, 1.2f, [] { return g_settings.fullMap ? 140.0f : g_settings.grassRadius; }, 12, 0.2f, 0.45f});
@@ -529,6 +542,7 @@ void defineLayers() {
                      {"Lupin.glb", 0.0f}, {"Jalapeno.glb", 0.07f}, {"Leafy Bush A.glb", 0.03f}, {"Leafy Bush B.glb", 0.03f}, {"Leafy Herb A.glb", 0.025f}, {"Leafy Herb B.glb", 0.025f}, {"Leafy Clump A.glb", 0.025f}, {"Leafy Clump B.glb", 0.025f}, {"Tall Shrub 01.glb", 0.03f}, {"Tall Shrub 02.glb", 0.03f}, {"mtree:abelia-01", 0.012f}, {"mtree:abelia-02", 0.012f}, {"mtree:abelia-03", 0.012f}, {"mtree:abelia-04", 0.012f}, {"mtree:fern-01", 0.02f}, {"mtree:fern-02", 0.012f}, {"mtree:fern-03", 0.02f}, {"mtree:fern-04", 0.02f}, {"mtree:nettle-01", 0.01f}, {"mtree:nettle-02", 0.01f}, {"mtree:moss-01", 0.012f}, {"mtree:moss-02", 0.012f}, {"mtree:moss-03", 0.012f}, {"mtree:cistus-01", 0.01f}, {"mtree:cistus-02", 0.01f}, {"mtree:cistus-03", 0.01f}, {"mtree:cistus-04", 0.01f}, {"mtree:cistus-05", 0.01f}, {"mtree:cistus-06", 0.01f}, {"Tall Shrub 03.glb", 0}, {"Tall Shrub 04.glb", 0}, {"Tall Shrub 05.glb", 0}, {"Tall Shrub 06.glb", 0}, {"Tall Shrub 07.glb", 0}, {"Tall Shrub 08.glb", 0}, {"Tall Shrub 09.glb", 0}, {"Tall Shrub 10.glb", 0}, {"Ground Litter.glb", 0}, {"Ground Twigs.glb", 0}, {"Ground Cones.glb", 0}, {"Reeds.glb", 0}},   // weight 0: only the outer meadows grow it (keeps every plant of the first valley where it was)
                     5,
                     [](float x, float z, float h) -> float {
+                      if (world::realMap()) { if (shrineNear(x, z)) return 0; h = std::min(h, 60.0f); }   // v1.3.31 real map: forested to the tops (all of it lies below the real treeline); v1.3.32: nothing grows in the temples
                       if (h < -0.5f || h > 88 || world::pathDistance(x, z) < 3.0f || world::nearRoute(x, z) < 4.2f || hypot2(x, z) < SETTLEMENT_RADIUS || world::slopeAt(x, z) > 0.8f) return 0;
                       { float rm = world::riverMask(x, z); if (rm > 0.3f) return rm < 0.75f ? 0.9f : 0.0f; }   // v1.1.1: the bank strip takes reeds
                       if (world::lakeAt(x, z, 1) >= 0) return 0;
@@ -538,8 +552,9 @@ void defineLayers() {
                       return std::min(1.0f, 0.3f + 0.85f * fd + 0.35f * edge + 0.25f * pathSide * sstep(fd, 0.1f, 0.4f));
                     },
                     0.45f, 0.9f, [] { return g_settings.fullMap ? 260.0f : g_settings.undergrowthRadius; }, 32, 0.3f, 0.6f});
-  LAYERS.push_back({L_ROCK, 303, {{"Rock Medium.glb", 0.3f}, {"Rock Slab.glb", 0.18f}, {"Rock Jagged.glb", 0.14f}, {"Rock Boulder.glb", 0.18f}, {"Stump.glb", 0.08f}, {"Stump Broken.glb", 0.07f}, {"Log Fallen.glb", 0.12f}}, 3,
+  LAYERS.push_back({L_ROCK, 303, {{"Rock Medium.glb", 0.3f}, {"Rock Slab.glb", 0.18f}, {"Rock Jagged.glb", 0.14f}, {"Rock Boulder.glb", 0.18f}, {"Rock Moss A.glb", 0.16f}, {"Rock Moss B.glb", 0.16f}, {"Stump.glb", 0.08f}, {"Stump Broken.glb", 0.07f}, {"Log Fallen.glb", 0.12f}}, 3,
                     [](float x, float z, float h) -> float {
+                      if (world::realMap()) { if (shrineNear(x, z)) return 0; h = std::min(h, 60.0f); }   // v1.3.31 real map: forested to the tops (all of it lies below the real treeline); v1.3.32: nothing grows in the temples
                       if (h < -0.8f || hypot2(x, z) < 14) return 0;
                       float pd = world::pathDistance(x, z), nr = world::nearRoute(x, z);
                       if (pd < 3.5f || nr < 5.5f) return 0.0f;   // v0.9.79: nothing on or at the edge of paths/roads
@@ -559,6 +574,7 @@ void defineLayers() {
                      {"mtree:maple-01", 0.03f}, {"mtree:maple-02", 0.03f}, {"mtree:maple-03", 0.03f}, {"mtree:maple-04", 0.03f}, {"mtree:maple-05", 0.03f}, {"mtree:maple-06", 0.03f}},   // v1.3.6: alders baked from photo models  // tall variants stand among the usual heights
                     3,
                     [](float x, float z, float h) -> float {
+                      if (world::realMap()) { if (shrineNear(x, z)) return 0; h = std::min(h, 60.0f); }   // v1.3.31 real map: forested to the tops (all of it lies below the real treeline); v1.3.32: nothing grows in the temples
                       if (h < -0.3f || h > 84 || world::slopeAt(x, z) > 0.85f || world::nearRoute(x, z) < 4.5f) return 0;
                       if (world::pathDistance(x, z) < 3.5f) return 0;
                       if (world::riverMask(x, z) > 0.05f) return 0;
@@ -656,7 +672,10 @@ float impostorNearS(float ds) {
 }
 float midNear() { return midNearS(effScale()); }
 float impostorNear() { return impostorNearS(effScale()); }
-float canopyNear() { if (const char* e = std::getenv("HW_CANOPYNEAR")) return (float)std::atof(e); return std::min(HAZE_CULL - CANOPY_BAND, clampf(78 * g_settings.drawDist(), 145, 235)) * (1.0f - 0.25f * sky::rainAmount()); }  // 0.9.54: merged crowns take over at ~120 m (were ~280 m), billboards only 60-120 m  // rain: far canopy ends sooner (hidden in the fog)
+// v1.3.31: how far the camera stands above the ground under it (0 on foot .. 1 at ~60 m up: summits, cliff tops). From
+// up there whole slopes of forest are in view at once, so the picture trees hand over to the cheap canopy sooner.
+float altK() { static int fr = -1; static float k = 0; if (fr != render::frameNo) { fr = render::frameNo; const Vec3& c = render::cam.pos; k = sstep(c.y - world::getTerrainHeight(c.x, c.z), 12.0f, 60.0f); } return k; }
+float canopyNear() { if (const char* e = std::getenv("HW_CANOPYNEAR")) return (float)std::atof(e); return std::min(HAZE_CULL - CANOPY_BAND, clampf(78 * g_settings.drawDist(), 145, 235)) * (1.0f - 0.25f * sky::rainAmount()) * (1.0f - 0.3f * altK()); }  // 0.9.54: merged crowns take over at ~120 m (were ~280 m), billboards only 60-120 m  // rain: far canopy ends sooner (hidden in the fog)
 float impostorOuter() { return canopyNear() + CANOPY_BAND; }
 
 struct LodCfg { float mid, imp, outer; bool canopy; };
@@ -1920,7 +1939,7 @@ void captureOct(int only, bool mips, int vFrom, int vTo) {
 
 Mesh g_canopy;
 // the canopy sheet is cut into 160 m tiles so only those in view and inside the haze are sent to the GPU
-struct CanopyTile { size_t first; GLsizei count; Vec3 mn, mx; };
+struct CanopyTile { size_t first; GLsizei count; Vec3 mn, mx; size_t firstF = 0; GLsizei countF = 0; };   // F: the far version (v1.3.31)
 std::vector<CanopyTile> g_canopyTiles;
 const float CANOPY_STEP = 5.0f;
 
@@ -2173,6 +2192,25 @@ void buildCanopy() {
         ct.mx = Vec3(std::max(ct.mx.x, t.x + t.r), std::max(ct.mx.y, t.y + t.h), std::max(ct.mx.z, t.z + t.r));
       }
       ct.count = (GLsizei)(md.idx.size() - ct.first);
+      // v1.3.31 far version (past ~320 m, or sooner seen from high up): every other tree, one fuller lump (~1/10 the
+      // triangles). From a summit the whole valley is in view: this was 36 ms of a 65 ms frame on a P600
+      ct.firstF = md.idx.size();
+      for (const T& t : L) {
+        float hk = std::fmod(std::floor(t.x * 1.7f) * 0.7548777f + std::floor(t.z * 1.7f) * 0.5698403f, 1.0f); if (hk < 0) hk += 1;
+        if (hk > 0.55f) continue;
+        float bk = std::fmod(std::floor(t.x * 2.0f) * 0.6180339f + std::floor(t.z * 2.0f) * 0.7548777f, 1.0f); if (bk < 0) bk += 1;
+        auto C = [&](float ao) { return (uint32_t)(bk * 255) | ((uint32_t)(t.pine * 255) << 8) | ((uint32_t)((t.type + 0.5f) / 255.0f * 255) << 16) | ((uint32_t)(clampf(ao, 0, 1) * 255) << 24); };
+        if (t.pine) {
+          uint32_t r0 = ring(t, t.h * 0.12f, t.r * 1.05f, -0.1f, t.rot, C(0.2f));
+          cap(r0, vert(t.x, t.y + t.h, t.z, Vec3(0, 1, 0), C(0.85f)));
+        } else {
+          uint32_t r0 = ring(t, t.h * 0.22f, t.r * 0.75f, -0.75f, t.rot, C(0.15f));
+          uint32_t r1 = ring(t, t.h * 0.55f, t.r * 1.3f, 0.1f, t.rot + 0.52f, C(0.55f));
+          band(r0, r1);
+          cap(r1, vert(t.x, t.y + t.h * 0.98f, t.z, Vec3(0, 1, 0), C(1.0f)));
+        }
+      }
+      ct.countF = (GLsizei)(md.idx.size() - ct.firstF);
       if (ct.count > 0) g_canopyTiles.push_back(ct);
     }
   md.vertexCount = nv;
@@ -3021,14 +3059,19 @@ void drawOpaque() {
       const size_t isz = g_canopy.indexType == GL_UNSIGNED_INT ? 4 : 2;
       const Vec3 cp = render::cam.pos;
       const float cn0 = canopyNear();
+      // v1.3.31: tiles wholly past farD use the far version; high above the ground (a summit, a cliff top) it starts sooner
+      const float above = cp.y - world::getTerrainHeight(cp.x, cp.z);
+      const float farD = std::max(cn0 + 60.0f, 330.0f - 1.6f * clampf(above - 8.0f, 0.0f, 80.0f));
       for (const CanopyTile& t : g_canopyTiles) {
         float dx = std::max(0.0f, std::max(t.mn.x - cp.x, cp.x - t.mx.x)), dz = std::max(0.0f, std::max(t.mn.z - cp.z, cp.z - t.mx.z));
         float fx = std::max(std::fabs(t.mn.x - cp.x), std::fabs(t.mx.x - cp.x)), fz = std::max(std::fabs(t.mn.z - cp.z), std::fabs(t.mx.z - cp.z));
         if (fx * fx + fz * fz < cn0 * cn0) continue;   // whole tile still inside the impostor range
         if (dx * dx + dz * dz > (HAZE_CULL + 40) * (HAZE_CULL + 40) || !render::cam.box(t.mn, t.mx)) continue;
-        glDrawElements(GL_TRIANGLES, t.count, g_canopy.indexType, (const void*)(t.first * isz));
+        bool far = dx * dx + dz * dz > farD * farD && t.countF > 0;
+        GLsizei cnt = far ? t.countF : t.count;
+        glDrawElements(GL_TRIANGLES, cnt, g_canopy.indexType, (const void*)((far ? t.firstF : t.first) * isz));
         gfx::drawCalls++;
-        gfx::triangles += t.count / 3;
+        gfx::triangles += cnt / 3;
       }
     }
   }

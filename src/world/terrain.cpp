@@ -2,6 +2,7 @@
 #include <unordered_map>
 #include "terrain.h"
 #include "../core/noise.h"
+#include "../platform/platform.h"
 #include <thread>
 #include <functional>
 #include <cstdlib>
@@ -22,6 +23,9 @@ P2 BRIDGE_SITE{-32, 10};
 float BRIDGE_ROT = 0;
 std::vector<Place> PLACES;
 P2 FORD_SITE{-30, -135};
+P2 FALL_DIR{0.08f, -1.0f};
+std::vector<Poi> POIS;
+std::vector<River> STREAMS;
 
 namespace {
 
@@ -81,6 +85,128 @@ std::vector<Escarp> ESCARPS = {
   {0, 0, 175, 0.25f, 1.25f, 8, 4},
   {0, 0, 158, 2.6f, 3.45f, 7, 4},
 };
+
+// ---- v1.3.30: the real map. assets/maps/supin holds the Supin valley on the Har Ki Dun trek (Uttarakhand), cut from
+// Copernicus DEM GLO-30 (heights), ESA WorldCover 2021 (forest / meadow / rock) and OpenStreetMap (river, trails,
+// hamlets); tools/realmap/build_map.py makes it. Origin = the village; x east, z south; heights = (DEM - ref) * vscale.
+// Without those files (or with HW_OLDMAP) the old hand-made valley is built instead.
+struct RealMap {
+  bool ok = false;
+  float ref = 0, vs = 0.35f;
+  int dn = 0; float d0 = 0, ds = 20;          // DEM grid: dn x dn, first sample at d0, spacing ds (metres)
+  std::vector<float> dem;
+  int fn = 0; float f0 = 0, fs = 150;         // far DEM: +-30 km at 150 m (0 = no data: outside the source tile)
+  std::vector<float> far;
+  int ln = 0; float l0 = 0, lsz = 10;         // land cover grid
+  std::vector<uint8_t> lc;
+  std::vector<std::array<float, 3>> river;    // x, z, water level
+  P2 bridge{0, 0};
+  struct Sm { std::string name; float x, z; };
+  std::vector<Sm> summits;
+  std::vector<P2> lakes;
+  std::vector<std::vector<P2>> coreRoads, outerRoads;
+  std::vector<Place> places;
+  std::vector<std::vector<std::array<float, 3>>> streams;   // x, z, water level
+  struct P { std::string kind, name; float x, z, y0; };
+  std::vector<P> pois;
+} RM;
+
+float demRaw(float x, float z) {   // bicubic (Catmull-Rom) over the 20 m DEM, metres above sea level
+  float gx = clampf((x - RM.d0) / RM.ds, 1, RM.dn - 3.001f), gz = clampf((z - RM.d0) / RM.ds, 1, RM.dn - 3.001f);
+  int ix = (int)gx, iz = (int)gz;
+  float fx = gx - ix, fz = gz - iz;
+  auto w = [](float t, float* o) { float t2 = t * t, t3 = t2 * t; o[0] = -0.5f*t3 + t2 - 0.5f*t; o[1] = 1.5f*t3 - 2.5f*t2 + 1; o[2] = -1.5f*t3 + 2*t2 + 0.5f*t; o[3] = 0.5f*t3 - 0.5f*t2; };
+  float wx[4], wz[4];
+  w(fx, wx); w(fz, wz);
+  float r = 0;
+  for (int j = 0; j < 4; j++) {
+    const float* row = &RM.dem[(size_t)(iz - 1 + j) * RM.dn + ix - 1];
+    r += wz[j] * (row[0] * wx[0] + row[1] * wx[1] + row[2] * wx[2] + row[3] * wx[3]);
+  }
+  return r;
+}
+float demAt(float x, float z) { return (demRaw(x, z) - RM.ref) * RM.vs; }
+float farRaw(float x, float z, bool& ok) {   // bilinear over the 150 m far DEM; ok = false where the tile has no data
+  ok = false;
+  if (RM.far.empty()) return 0;
+  float gx = (x - RM.f0) / RM.fs, gz = (z - RM.f0) / RM.fs;
+  if (gx < 0 || gz < 0 || gx > RM.fn - 1.001f || gz > RM.fn - 1.001f) return 0;
+  int ix = (int)gx, iz = (int)gz;
+  float fx = gx - ix, fz = gz - iz;
+  const float* r0 = &RM.far[(size_t)iz * RM.fn + ix], *r1 = r0 + RM.fn;
+  if (r0[0] < 300 || r0[1] < 300 || r1[0] < 300 || r1[1] < 300) return 0;
+  ok = true;
+  return (r0[0] * (1 - fx) + r0[1] * fx) * (1 - fz) + (r1[0] * (1 - fx) + r1[1] * fx) * fz;
+}
+// fraction of the land-cover cells round (x, z) that are class c (bilinear over 10 m cells, so edges are soft)
+float lcFrac(float x, float z, int c) {
+  if (RM.lc.empty()) return 0;
+  float gx = (x - RM.l0) / RM.lsz, gz = (z - RM.l0) / RM.lsz;
+  int ix = (int)std::floor(gx), iz = (int)std::floor(gz);
+  float fx = gx - ix, fz = gz - iz, r = 0;
+  for (int j = 0; j < 2; j++)
+    for (int i = 0; i < 2; i++) {
+      int a = std::max(0, std::min(RM.ln - 1, ix + i)), b = std::max(0, std::min(RM.ln - 1, iz + j));
+      r += (RM.lc[(size_t)b * RM.ln + a] == c ? 1.0f : 0.0f) * (i ? fx : 1 - fx) * (j ? fz : 1 - fz);
+    }
+  return r;
+}
+bool loadRealMap() {
+  if (std::getenv("HW_OLDMAP")) return false;
+  const std::string dir = platform::assetPath("maps/supin/");
+  FILE* f = std::fopen((dir + "map.txt").c_str(), "r");
+  if (!f) return false;
+  std::string line;
+  char buf[1 << 16];
+  auto nums = [](const char* p) { std::vector<float> v; char* e; for (;;) { float x = std::strtof(p, &e); if (e == p) break; v.push_back(x); p = e; } return v; };
+  while (std::fgets(buf, sizeof buf, f)) {
+    line = buf;
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    size_t sp = line.find(' ');
+    std::string k = line.substr(0, sp), rest = sp == std::string::npos ? "" : line.substr(sp + 1);
+    if (k == "ref") RM.ref = std::strtof(rest.c_str(), nullptr);
+    else if (k == "vscale") RM.vs = std::strtof(rest.c_str(), nullptr);
+    else if (k == "dem") { auto v = nums(rest.c_str()); RM.dn = (int)v[0]; RM.d0 = v[1]; RM.ds = v[2]; }
+    else if (k == "far") { auto v = nums(rest.c_str()); RM.fn = (int)v[0]; RM.f0 = v[1]; RM.fs = v[2]; }
+    else if (k == "landcover") { auto v = nums(rest.c_str()); RM.ln = (int)v[0]; RM.l0 = v[1]; RM.lsz = v[2]; }
+    else if (k == "river") { auto v = nums(rest.c_str()); for (size_t i = 0; i + 2 < v.size(); i += 3) RM.river.push_back({v[i], v[i + 1], v[i + 2]}); }
+    else if (k == "bridge") { auto v = nums(rest.c_str()); RM.bridge = {v[0], v[1]}; }
+    else if (k == "summit" || k == "place") {
+      size_t bar = rest.find('|');
+      auto v = nums(rest.c_str() + bar + 1);
+      if (k == "summit") RM.summits.push_back({rest.substr(0, bar), v[0], v[1]});
+      else RM.places.push_back({rest.substr(0, bar), v[0], v[1]});
+    }
+    else if (k == "lake") { auto v = nums(rest.c_str()); RM.lakes.push_back({v[0], v[1]}); }
+    else if (k == "stream") { auto v = nums(rest.c_str()); std::vector<std::array<float, 3>> st; for (size_t i = 0; i + 2 < v.size(); i += 3) st.push_back({v[i], v[i + 1], v[i + 2]}); if (st.size() > 3) RM.streams.push_back(st); }
+    else if (k == "poi") {
+      size_t b1 = rest.find('|'), b2 = rest.find('|', b1 + 1);
+      auto v = nums(rest.c_str() + b2 + 1);
+      if (v.size() >= 2) RM.pois.push_back({rest.substr(0, b1), rest.substr(b1 + 1, b2 - b1 - 1), v[0], v[1], 0});
+    }
+    else if (k == "road") {
+      bool core = rest.compare(0, 4, "core") == 0;
+      auto v = nums(rest.c_str() + (core ? 4 : 5));
+      std::vector<P2> pts;
+      for (size_t i = 0; i + 1 < v.size(); i += 2) pts.push_back({v[i], v[i + 1]});
+      (core ? RM.coreRoads : RM.outerRoads).push_back(pts);
+    }
+  }
+  std::fclose(f);
+  RM.dem.resize((size_t)RM.dn * RM.dn);
+  if (FILE* g = std::fopen((dir + "dem.f32").c_str(), "rb")) { size_t n = std::fread(RM.dem.data(), 4, RM.dem.size(), g); std::fclose(g); if (n != RM.dem.size()) return false; } else return false;
+  if (RM.fn > 4) {
+    RM.far.resize((size_t)RM.fn * RM.fn);
+    if (FILE* g = std::fopen((dir + "far.f32").c_str(), "rb")) { size_t n = std::fread(RM.far.data(), 4, RM.far.size(), g); std::fclose(g); if (n != RM.far.size()) RM.far.clear(); } else RM.far.clear();
+  }
+  RM.lc.resize((size_t)RM.ln * RM.ln);
+  if (FILE* g = std::fopen((dir + "landcover.u8").c_str(), "rb")) { size_t n = std::fread(RM.lc.data(), 1, RM.lc.size(), g); std::fclose(g); if (n != RM.lc.size()) RM.lc.clear(); }
+  for (auto& q : RM.pois) q.y0 = (demRaw(q.x, q.z) - RM.ref) * RM.vs;
+  RM.ok = RM.dn > 4 && RM.river.size() > 4 && RM.summits.size() >= 5 && RM.lakes.size() >= 2 && RM.coreRoads.size() >= CORE_ROADS;
+  std::printf("real map: %s (%zu river pts, %zu summits, %zu roads)\n", RM.ok ? "Supin valley" : "incomplete, using the old valley", RM.river.size(), RM.summits.size(), RM.coreRoads.size() + RM.outerRoads.size());
+  return RM.ok;
+}
 
 struct PeakDef { const char* name; float a, h, r; };
 PeakDef PEAKS[] = {
@@ -156,13 +282,140 @@ struct PathSeg { uint8_t kind; uint16_t id; uint32_t i; };
 std::vector<PathSeg> g_pathSegs;
 SegIndex g_pathIndex;
 SegIndex g_riverIndex;
+constexpr float STREAM_REACH = 22.0f;
+SegIndex g_streamIndex;
+std::vector<std::array<uint32_t, 2>> g_streamSegs;   // (stream, point index) per indexed segment
 std::vector<std::vector<int>> g_stepCells;
 
 float riverBaseHalfWidth(float s) {
   return 6.4f + 1.2f * std::sin(s * 0.017f) + 0.9f * std::sin(s * 0.041f + 1.0f);
 }
 
+float naturalHeight(float x, float z);
+void buildRiverReal() {   // v1.3.30: the Supin from OpenStreetMap, its water level from the DEM (falling downstream)
+  std::vector<P2> ctrl;
+  for (auto& r : RM.river) ctrl.push_back({r[0], r[1]});
+  std::vector<float> ccum = cumulative(ctrl);
+  River& R = RIVER;
+  R.pts = catmull(ctrl, 2.0f);
+  R.cum = cumulative(R.pts);
+  R.len = R.cum.back();
+  R.head = R.pts[0];
+  size_t n = R.pts.size();
+  R.wy.resize(n); R.hw.resize(n); R.depth.resize(n); R.rapid.resize(n);
+  float bd = 1e9f, sBridge = 0;
+  for (size_t i = 0; i < n; i++) { float d = hypot2(R.pts[i][0] - RM.bridge[0], R.pts[i][1] - RM.bridge[1]); if (d < bd) { bd = d; sBridge = R.cum[i]; BRIDGE_SITE = R.pts[i]; } }
+  // the ford: where the river leaves the map side nearest a trail, ~2/3 of the way down
+  float sFord = R.len * 0.68f;
+  for (size_t i = 0; i < n; i++) if (R.cum[i] >= sFord) { FORD_SITE = R.pts[i]; break; }
+  for (size_t i = 0; i < n; i++) {
+    float s = R.cum[i], f = s / R.len * ccum.back();
+    size_t k = 1;
+    while (k + 1 < ccum.size() && ccum[k] < f) k++;
+    float t = clampf((f - ccum[k - 1]) / std::max(1e-3f, ccum[k] - ccum[k - 1]), 0, 1);
+    R.wy[i] = lerpf(RM.river[k - 1][2], RM.river[k][2], t);
+    float hw = riverBaseHalfWidth(s);
+    size_t a = i > 3 ? i - 3 : 0, b = std::min(n - 1, i + 3);
+    float ax = R.pts[i][0] - R.pts[a][0], az = R.pts[i][1] - R.pts[a][1];
+    float bx = R.pts[b][0] - R.pts[i][0], bz = R.pts[b][1] - R.pts[i][1];
+    float curv = std::fabs(std::atan2(ax * bz - az * bx, ax * bx + az * bz));
+    hw = (hw + curv * 6.0f) * (0.82f + 0.4f * valueNoise(s * 0.021f, 3.7f, 211));
+    float depth = 0.72f + 0.3f * std::sin(s * 0.023f + 0.4f) + curv * 1.2f;
+    float kb = sstep(std::fabs(s - sBridge), 6, 34);
+    hw = lerpf(5.6f, hw, kb); depth = lerpf(0.85f, depth, kb);
+    float kf = sstep(std::fabs(s - sFord), 5, 26);
+    hw = lerpf(8.6f, hw, kf); depth = lerpf(0.3f, depth, kf);
+    R.hw[i] = hw; R.depth[i] = std::min(1.3f, depth);
+  }
+  for (size_t i = 0; i < n; i++) {
+    size_t a = i > 0 ? i - 1 : 0, b = std::min(n - 1, i + 1);
+    float ds = std::max(0.5f, R.cum[b] - R.cum[a]);
+    float slope = (R.wy[a] - R.wy[b]) / ds;
+    R.rapid[i] = clampf((slope - 0.008f) * 45.0f, 0, 1);
+    R.depth[i] = lerpf(R.depth[i], 0.42f, R.rapid[i] * 0.8f);
+  }
+  {
+    size_t i = 0; float best = 1e9f;
+    for (size_t k = 0; k < n; k++) { float d = std::fabs(R.cum[k] - sBridge); if (d < best) { best = d; i = k; } }
+    size_t a = i > 2 ? i - 2 : 0, b = std::min(n - 1, i + 2);
+    float tx = R.pts[b][0] - R.pts[a][0], tz = R.pts[b][1] - R.pts[a][1], l = hypot2(tx, tz);
+    BRIDGE_ROT = std::atan2(-tx / l, -tz / l);
+  }
+  std::vector<std::array<float, 5>> segs;
+  for (size_t i = 1; i < n; i++) segs.push_back({R.pts[i - 1][0], R.pts[i - 1][1], R.pts[i][0], R.pts[i][1], R.hw[i] + RIVER_REACH});
+  g_riverIndex.build(segs, 1.0f);
+  // the falls: the river now starts inside the map; the cliff it drops over stands upstream of the head
+  {
+    size_t k = std::min<size_t>(n - 1, 6);
+    float dx = R.pts[0][0] - R.pts[k][0], dz = R.pts[0][1] - R.pts[k][1], l = std::max(1e-3f, hypot2(dx, dz));
+    FALL_DIR = {dx / l, dz / l};
+  }
+  // v1.3.31: side streams. Narrow (1.2-2.2 m half width), shallow, white where they run steep; cut into gullies
+  STREAMS.clear();
+  g_streamSegs.clear();
+  g_streamIndex = SegIndex{};   // empty while the levels are read off the uncut ground
+  std::vector<std::array<float, 5>> ss;
+  for (auto& raw0 : RM.streams) {
+    std::vector<P2> ctrl;
+    std::vector<std::array<float, 3>> rawX = raw0;
+    {  // v1.3.32: run the stream on into the river (the data stops ~12 m short of its bank)
+      auto e = raw0.back(); float bd = 1e9f; P2 bp{0, 0};
+      for (auto& rp : RM.river) { float d = hypot2(rp[0] - e[0], rp[1] - e[1]); if (d < bd) { bd = d; bp = {rp[0], rp[1]}; } }
+      if (bd < 45) rawX.push_back({bp[0], bp[1], e[2]});
+    }
+    const auto& raw = rawX;
+    for (size_t i = 0; i < raw.size(); i++) {   // OSM draws streams as straight runs: give them a meander (+-3 m, not at the ends)
+      float w = (i == 0 || i + 1 == raw.size()) ? 0.0f : (valueNoise(raw[i][0] * 0.03f, raw[i][1] * 0.03f, 217) - 0.5f) * 6.0f;
+      size_t a = i > 0 ? i - 1 : 0, b = std::min(raw.size() - 1, i + 1);
+      float tx = raw[b][0] - raw[a][0], tz = raw[b][1] - raw[a][1], l = std::max(1e-3f, hypot2(tx, tz));
+      ctrl.push_back({raw[i][0] - tz / l * w, raw[i][1] + tx / l * w});
+    }
+    std::vector<float> ccum = cumulative(ctrl);
+    River S;
+    S.pts = catmull(ctrl, 2.0f);
+    S.cum = cumulative(S.pts);
+    S.len = S.cum.back();
+    S.head = S.pts[0];
+    size_t m = S.pts.size();
+    S.wy.resize(m); S.hw.resize(m); S.depth.resize(m); S.rapid.resize(m);
+    for (size_t i = 0; i < m; i++) {
+      float f = S.cum[i] / S.len * ccum.back();
+      size_t k = 1;
+      while (k + 1 < ccum.size() && ccum[k] < f) k++;
+      float t = clampf((f - ccum[k - 1]) / std::max(1e-3f, ccum[k] - ccum[k - 1]), 0, 1);
+      S.wy[i] = lerpf(raw[k - 1][2], raw[k][2], t);
+      S.hw[i] = (1.25f + 0.75f * (S.cum[i] / S.len)) * (0.85f + 0.3f * valueNoise(S.cum[i] * 0.05f, 1.3f, 215));   // 2.5-4 m wide: narrower than the 2.4 m height grid can't be cut
+      S.depth[i] = 0.28f;
+    }
+    STREAMS.push_back(std::move(S));
+  }
+  // v1.3.32: the stream level comes from the ground as built (cliff benches, noise, the village squeeze), not the 30 m
+  // DEM: the uncut ground along the course, smoothed, never rising downstream, 0.45 m down. The gully is then cut to it,
+  // so the water always sits in its own channel (it floated over hollows and hid under bumps in v1.3.31)
+  for (River& S : STREAMS) {
+    size_t m = S.pts.size();
+    std::vector<float> g(m);
+    for (size_t i = 0; i < m; i++) g[i] = naturalHeight(S.pts[i][0], S.pts[i][1]);   // no stream index yet: uncut
+    for (size_t i = 0; i < m; i++) {
+      float a = 0; int c = 0;
+      for (int k = -3; k <= 3; k++) { long j = (long)i + k; if (j >= 0 && j < (long)m) { a += g[j]; c++; } }
+      S.wy[i] = std::min(g[i], a / c) - 0.45f;
+      if (i > 0) S.wy[i] = std::min(S.wy[i], S.wy[i - 1]);
+    }
+    for (size_t i = 0; i < m; i++) {
+      size_t a = i > 0 ? i - 1 : 0, b = std::min(m - 1, i + 1);
+      S.rapid[i] = clampf(((S.wy[a] - S.wy[b]) / std::max(0.5f, S.cum[b] - S.cum[a]) - 0.03f) * 6.0f, 0, 1);
+    }
+    for (size_t i = 1; i < m; i++) {
+      ss.push_back({S.pts[i - 1][0], S.pts[i - 1][1], S.pts[i][0], S.pts[i][1], S.hw[i] + STREAM_REACH});
+      g_streamSegs.push_back({(uint32_t)(&S - STREAMS.data()), (uint32_t)i});
+    }
+  }
+  g_streamIndex.build(ss, 1.0f);
+}
+
 void buildRiver() {
+  if (RM.ok) { buildRiverReal(); return; }
   std::vector<P2> ctrl = {
     {{-40, -440}}, {{-28, -402}}, {{-50, -352}}, {{-84, -302}}, {{-72, -246}}, {{-40, -196}}, {{-30, -150}},
     {{-58, -102}}, {{-62, -56}}, {{-40, -18}}, {{-32, 10}}, {{-46, 46}}, {{-78, 92}}, {{-84, 142}},
@@ -307,11 +560,29 @@ RiverHit riverQuery(float x, float z) {
   return h;
 }
 
+float streamDist(float x, float z, float* wy, float* hw) {
+  float best = 1e9f;
+  int32_t a, b;
+  if (STREAMS.empty() || !g_streamIndex.cell(x, z, a, b)) return best;
+  for (int32_t n = a; n < b; n++) {
+    const auto& sg = g_streamSegs[g_streamIndex.items[n]];
+    const River& S = STREAMS[sg[0]];
+    size_t i = sg[1];
+    float ax = S.pts[i - 1][0], az = S.pts[i - 1][1], vx = S.pts[i][0] - ax, vz = S.pts[i][1] - az;
+    float L2 = std::max(1e-6f, vx * vx + vz * vz), t = clampf(((x - ax) * vx + (z - az) * vz) / L2, 0, 1);
+    float d = hypot2(x - ax - vx * t, z - az - vz * t);
+    if (d < best) { best = d; if (wy) *wy = lerpf(S.wy[i - 1], S.wy[i], t); if (hw) *hw = lerpf(S.hw[i - 1], S.hw[i], t); }
+  }
+  return best;
+}
+
 float riverMask(float x, float z) {
   RiverHit q = riverQuery(x, z);
-  if (q.d > 1e8f) return 0;
-  return 1.0f - sstep(q.d, q.hw - 2.0f, q.hw + 5.0f);
+  float m = q.d > 1e8f ? 0.0f : 1.0f - sstep(q.d, q.hw - 2.0f, q.hw + 5.0f);
+  if (!STREAMS.empty()) { float hw = 1.5f, sd = streamDist(x, z, nullptr, &hw); if (sd < hw + 3) m = std::max(m, 0.7f * (1.0f - sstep(sd, hw - 0.5f, hw + 2.5f))); }
+  return m;
 }
+bool realMap() { return RM.ok; }
 
 
 // lake shores: bays and points around the rim plus a ragged waterline, so no lake is a perfect circle.
@@ -350,6 +621,7 @@ float valleyRadius(float x, float z) {
 // the mountain wall that used to ring the first valley now rings the whole map: same shape, pushed out by WARP
 constexpr float WARP = MAP_HALF - CORE_HALF + 20;
 float mountainFactor(float x, float z) {
+  if (RM.ok) return std::max(lcFrac(x, z, 60), lcFrac(x, z, 70)) * sstep(demAt(x, z), 40.0f, 90.0f);   // bare rock / snow up high
   float rv = valleyRadius(x, z);
   return sstep(hypot2(x, z) - WARP, rv - 14, rv + 95);
 }
@@ -357,6 +629,16 @@ float mountainFactor(float x, float z) {
 float forestDensity(float x, float z) {
   float n = fbm(x * 0.008f + 40, z * 0.008f - 12, 2, 7);
   float d = sstep(n, -0.35f, 0.3f);
+  if (RM.ok) {   // real map: WorldCover tree cover (shrubland half), feathered over ~15 m with a little noise so edges are not 10 m stairs
+    float j = (fbm(x * 0.05f + 3, z * 0.05f - 7, 2, 8)) * 6.0f;
+    float t = lcFrac(x + j, z - j, 10) + 0.45f * lcFrac(x + j, z - j, 20);
+    d = sstep(t + (n - 0.0f) * 0.18f, 0.25f, 0.75f);
+    // v1.3.31: the satellite map calls nearly every slope 'tree cover'. Real Himalayan forest is stands and glades: break
+    // it into 60-150 m stands with grassy clearings (about a third of it), thinner on the cliff bands
+    float glade = fbm(x * 0.0075f - 11, z * 0.0075f + 4, 3, 17);
+    d *= sstep(glade, -0.32f, -0.02f);
+    d *= 0.8f;   // v1.3.34: a fifth fewer trees in the stands (more light on the floor, less for a P600 to draw)
+  }
   d *= sstep(hypot2(x, z), SETTLEMENT_RADIUS + 4, SETTLEMENT_RADIUS + 30);
   return d;
 }
@@ -365,7 +647,7 @@ namespace {
 
 float cliffMask(float x, float z) {
   const P2& h = RIVER.head;
-  float dirx = 0.08f, dirz = -1.0f;
+  float dirx = FALL_DIR[0], dirz = FALL_DIR[1];
   float px = x - h[0], pz = z - h[1];
   float behind = px * dirx + pz * dirz - 4.0f;
   if (behind < -6) return 0;
@@ -609,7 +891,88 @@ float applyWater(float x, float z, float h) {
   return h;
 }
 
+// where the cliff bands are cut (0..1): real slope steeper than ~37 degrees, away from the village
+float cliffZone(float x, float z) {
+  if (!RM.ok) return 0;
+  float e = 8.0f, gx = demAt(x + e, z) - demAt(x - e, z), gz = demAt(x, z + e) - demAt(x, z - e);
+  return sstep(hypot2(gx, gz) / (2 * e), 0.38f, 0.56f) * sstep(hypot2(x, z), 200.0f, 300.0f);
+}
+
+float naturalHeightReal(float x, float z) {
+  float r = hypot2(x, z);
+  float h = demAt(x, z);
+  // the DEM is 30 m: add what it cannot see. Swells, knolls and hollows (as on the old valley floor) everywhere, and
+  // rock ribs and gullies on the steep faces, scaled by how steep the real slope is there
+  float e = 8.0f, gx = demAt(x + e, z) - demAt(x - e, z), gz = demAt(x, z + e) - demAt(x, z - e);
+  float sl = hypot2(gx, gz) / (2 * e);
+  float swell = fbm(x * 0.026f + 5.3f, z * 0.026f - 3.1f, 3, 91) * 3.0f;
+  float knoll = ridged(x * 0.045f - 2.2f, z * 0.045f + 6.4f, 2, 92) * 1.6f - 0.8f;
+  float hollow = -sstep(valueNoise(x * 0.055f + 9.1f, z * 0.055f - 1.7f, 93), 0.62f, 0.9f) * 1.5f;
+  float rib = (ridged(x * 0.018f + 1.7f, z * 0.018f - 4.2f, 3, 94) - 0.5f) * 9.0f * sstep(sl, 0.25f, 0.6f);
+  float fine = fbm(x * 0.05f + 17, z * 0.05f - 9, 2, 3) * 1.2f + valueNoise(x * 0.12f, z * 0.12f, 41) * 0.4f;
+  float wild = sstep(r, SETTLEMENT_RADIUS + 6, SETTLEMENT_RADIUS + 45);
+  h += (swell + knoll + hollow) * wild + rib + fine;
+  // v1.3.31 cliff bands: where the real slope is steep (> ~37 degrees real) the face breaks into rock benches and 6-12 m
+  // walls you cannot walk up. The wall line wanders (phase noise), so it opens into ramps here and there: the way up
+  // is the trail, a gully, or a gap you find. Gentle ground (valley floor, meadows, the village) is left alone.
+  float ck = sstep(sl, 0.38f, 0.56f) * sstep(r, 200.0f, 300.0f);
+  if (ck > 0) {
+    // (v1.3.31b: wider, jagged, slightly leaning walls and benches that keep some of the slope; the first cut read as
+    // stacked boxes)
+    float step = 7.0f + 7.0f * valueNoise(x * 0.008f + 2.1f, z * 0.008f - 6.3f, 97);
+    float ph = fbm(x * 0.012f - 3.3f, z * 0.012f + 8.8f, 2, 98) * 0.9f + fbm(x * 0.05f + 1.1f, z * 0.05f - 2.7f, 2, 99) * 0.22f;
+    float q = h / step + ph, fl = std::floor(q), fr = q - fl;
+    float stepped = (fl + sstep(fr, 0.56f, 0.88f) - ph) * step;
+    float face = sstep(fr, 0.48f, 0.6f) * (1 - sstep(fr, 0.88f, 0.96f));   // on the wall itself: knobbly rock
+    stepped += (valueNoise(x * 0.35f, z * 0.35f, 101) - 0.5f) * 1.4f * face + (ridged(x * 0.09f, z * 0.09f, 2, 102) - 0.5f) * 1.6f * face;
+    h = lerpf(h, stepped, ck);
+  }
+  float cm = cliffMask(x, z);   // the falls: a bluff behind the river head
+  if (cm > 0) {
+    float side = std::fabs((x - RIVER.head[0]) * -FALL_DIR[1] + (z - RIVER.head[1]) * FALL_DIR[0]);
+    h += cm * CLIFF_HEIGHT - (1 - sstep(side, 3, 6)) * cm * 1.6f;
+  }
+  // v1.3.34 the temple tops: each summit stands on a crag. Within 55 m the ground is raised to a crown just under the
+  // temple, and a 6 m ring round it is cut to 18 m below the temple, so a wall at least ~15 m high rings every summit.
+  // The temple trail's carving cuts the only way through (players reached some temples straight up the slope)
+  for (const Summit& sm : SUMMITS) {
+    float d = hypot2(x - sm.x, z - sm.z);
+    if (d > 70) continue;
+    const float R = 55;
+    float jag = (valueNoise(std::atan2(z - sm.z, x - sm.x) * 4.0f + sm.x * 0.01f, 3.3f, 223) - 0.5f) * 6.0f;   // the rim wanders
+    float Rj = R + jag;
+    if (d < Rj) h = std::max(h, sm.h - 1.0f - d * 0.03f + (valueNoise(x * 0.15f, z * 0.15f, 224) - 0.5f) * 1.0f * sstep(d, 25.0f, 50.0f));
+    else if (d < Rj + 6.0f) h = std::min(h, sm.h - 18.0f - (valueNoise(x * 0.2f, z * 0.2f, 225)) * 2.0f);
+  }
+  for (auto& q : RM.pois) {   // level ground for the old hamlets and the shepherds' camps
+    float R = q.kind == "hamlet" ? 26.0f : q.kind == "thach" ? 14.0f : 0.0f;
+    if (R <= 0) continue;
+    float d = hypot2(x - q.x, z - q.z);
+    if (d < R) h = lerpf(h, q.y0, 1 - sstep(d, R * 0.55f, R));
+  }
+  {  // room to grow round the settlement (as v1.1.17): relief squeezed to a fifth within ~130 m, back to wild by ~260 m
+    float gk = 1 - sstep(r, 130.0f, 260.0f);
+    if (gk > 0) {
+      float gentle = 0.1f + (h - 0.1f) * 0.2f + (valueNoise(x * 0.025f, z * 0.025f, 91) - 0.5f) * 1.6f * sstep(r, SETTLEMENT_RADIUS + 4, SETTLEMENT_RADIUS + 30);
+      h = lerpf(h, gentle, gk * gk * (3 - 2 * gk));
+    }
+  }
+  h = lerpf(h, 0.1f, 1 - sstep(r, SETTLEMENT_RADIUS, SETTLEMENT_RADIUS + 22));
+  {  // side streams: a gully with steep banks, cut down to the water
+    float swy = 0, shw = 1.5f, sd = streamDist(x, z, &swy, &shw);
+    if (sd < shw + STREAM_REACH) {
+      float bank = swy + 0.35f + std::max(0.0f, sd - shw) * 0.85f;   // ~40 degree banks
+      float u = clampf(sd / std::max(0.4f, shw), 0, 1);
+      float bed = swy - 0.4f * (1 - u * u) - 0.12f;
+      float cut = sd < shw ? bed : bank;
+      h = lerpf(h, std::min(h, cut), 1 - sstep(sd, shw + STREAM_REACH * 0.6f, shw + STREAM_REACH));
+    }
+  }
+  return applyWater(x, z, h);
+}
+
 float naturalHeight(float x, float z) {
+  if (RM.ok) return naturalHeightReal(x, z);
   float r = hypot2(x, z);
   float rv = valleyRadius(x, z);
   float u, m;
@@ -671,6 +1034,7 @@ float naturalHeight(float x, float z) {
 }
 
 P2 trailhead(const Summit& s) {
+  if (RM.ok) { float d = hypot2(s.x, s.z); return {s.x - s.x / d * 99.0f, s.z - s.z / d * 99.0f}; }   // matches build_map.py
   float a = std::atan2(-s.z, -s.x);
   float d = hypot2(s.x, s.z) - (valleyRadius(s.x, s.z) - 6 + WARP);
   return {s.x + std::cos(a) * d, s.z + std::sin(a) * d};
@@ -785,6 +1149,11 @@ Road makeRoad(const std::vector<P2>& ctrl, bool anchorEnd) {
 }
 
 Route makeRoute(int peak, const std::vector<P2>& ctrl, std::vector<FeatSpec> specs, float target) {
+  if (RM.ok) {   // v1.3.31 real map: the cliff bands are the obstacle; the trails keep their rock stairs, not the jump puzzles
+    std::vector<FeatSpec> st;
+    for (auto& f : specs) if (f.kind == FeatKind::Stairs) st.push_back(f);
+    specs = st;
+  }
   const Summit& s = SUMMITS[peak];
   float a0 = std::atan2(-s.z, -s.x);
   P2 head = trailhead(s);
@@ -884,7 +1253,7 @@ float baseHeight(float x, float z) {
   if (q.td < ROUTE_REACH) {
     float cap = q.cap + std::max(0.0f, q.td - 7.0f) * 0.2f * (valueNoise(x * 0.05f, z * 0.05f, 79) - 0.5f);
     float x = h - cap;  // soft knee so the cut bank is a smooth curve, not a crease that zig-zags across the grid
-    h = lerpf(h, cap + x * 0.08f, sstep(x, -10.0f, 16.0f));
+    h = lerpf(h, cap + x * 0.08f, sstep(x, -10.0f, 16.0f) * (RM.ok ? 1 - sstep(q.td, 8.0f, 13.0f) : 1.0f));   // v1.3.34 real map: a narrow cut, so the switchbacks can't be short-cut across the cut banks
   }
   if (q.td < REACH) {
     // between two switchback legs ramp from one level to the other instead of leaving a wall at the midline
@@ -930,7 +1299,26 @@ float baseHeight(float x, float z) {
     float d = hypot2(x - s.x, z - s.z);
     if (d < PLATEAU + 6) h = lerpf(h, s.h, 1 - sstep(d, PLATEAU - 1, PLATEAU + 6));
   }
-  return std::max(-6.0f, h);
+  if (RM.ok && !STREAMS.empty()) {   // v1.3.32: the stream bed again, after the trails, the forest-floor mounds and the
+    // settlement flattening (they had lifted or buried it): where a trail crosses, it dips into a shallow ford
+    float swy = 0, shw = 1.5f, sd = streamDist(x, z, &swy, &shw);
+    if (sd < shw + 4) {
+      float u = clampf(sd / std::max(0.4f, shw), 0, 1);
+      float bed = sd < shw ? swy - 0.32f * (1 - u * u) - 0.08f : swy + 0.25f + (sd - shw) * 0.8f;
+      h = lerpf(h, std::min(h, bed), 1 - sstep(sd, shw + 1.5f, shw + 4.0f));
+    }
+  }
+  {  // v1.3.39 map edge: instead of an invisible wall, the ground turns into a sheer, jagged rock face (~70 deg) that
+     // rises 30 m inside the map's edge and keeps climbing, so it can't be walked up (the walk code refuses slopes
+     // steeper than ~45 deg). The slope is what blocks you; the clamp at the edge stays only as a safety net.
+    float e = std::max(std::fabs(x), std::fabs(z)), e0 = MAP_HALF - 30.0f;
+    if (e > e0) {
+      float u = e - e0;
+      float jag = (valueNoise(x * 0.12f, z * 0.12f, 231) - 0.5f) * 4.0f + (valueNoise(x * 0.35f, z * 0.35f, 232) - 0.5f) * 1.6f;
+      h += std::min(u, 3.0f) * 0.4f + std::max(0.0f, u - 3.0f) * 2.7f + jag * sstep(u, 2.0f, 12.0f);
+    }
+  }
+  return std::max(RM.ok ? -80.0f : -6.0f, h);
 }
 
 void parallelFor(int n, const std::function<void(int, int)>& fn) {
@@ -948,7 +1336,7 @@ void parallelFor(int n, const std::function<void(int, int)>& fn) {
 
 }  // namespace
 
-float outerWeight(float x, float z) { return sstep(hypot2(x, z) - valleyRadius(x, z), 10.0f, 100.0f); }
+float outerWeight(float x, float z) { return RM.ok ? 0.0f : sstep(hypot2(x, z) - valleyRadius(x, z), 10.0f, 100.0f); }
 void biomeWeights(float x, float z, float* w) {
   float ow = outerWeight(x, z);
   if (ow <= 0) { for (int i = 0; i < B_COUNT; i++) w[i] = 0; return; }
@@ -1022,15 +1410,20 @@ void routePoint(const Route& r, float s, float& x, float& z, float& dx, float& d
 // a point at angle a, `past` metres beyond the old valley's edge
 P2 outerPoint(float a, float past) {
   float c = std::cos(a), sn = std::sin(a);
+  if (RM.ok) { float r = std::min(760.0f, 380.0f + past * 1.6f); float k = std::max(std::fabs(c), std::fabs(sn)); r = std::min(r, 790.0f / std::max(k, 0.7071f)); return {c * r, sn * r}; }
   float r = valleyRadius(c * 260, sn * 260) + past;
   return {c * r, sn * r};
 }
 
 void generate() {
   NORTH = std::atan2(-440.0f, -40.0f);
+  static const bool realOk = loadRealMap();
+  (void)realOk;
   for (Pass& P : PASSES) P.cum = cumulative(P.pts);
   buildRiver();
   SUMMITS.clear();
+  if (RM.ok) for (auto& m : RM.summits) SUMMITS.push_back({m.name, m.x, m.z, demAt(m.x, m.z), 140});
+  else
   for (auto& P : PEAKS) {
     float cx = std::cos(P.a), cz = std::sin(P.a);
     float rr = std::min(MAP_HALF - 70, valleyRadius(cx * 260, cz * 260) + 110 + WARP);
@@ -1076,8 +1469,15 @@ void generate() {
     leg(aE, aN, gE, gN);
     leg(aN, aS - TAU, gN, gS);
   }
+  if (RM.ok) {   // v1.3.30: the real trails (core: the summit paths and trails that stay on one bank; outer: ones that ford)
+    defs.clear();
+    for (auto& r : RM.coreRoads) defs.push_back({r, false});
+    for (auto& r : RM.outerRoads) defs.push_back({r, false});
+  }
   std::vector<Lake> lakeDefs = {{"Sarovar Lake", 178, 132, 30, 0, 2.6f}, {"Tarn of Chandra", -186, -112, 23, 0, 2.2f},
                                 {"Andhera Tal", 0, 0, 30, 0, 2.4f}, {"Him Kund", 0, 0, 24, 0, 2.0f}, {"Neel Tal", 0, 0, 22, 0, 2.0f}};
+  if (RM.ok) lakeDefs = {{"Supin Tal", RM.lakes[0][0], RM.lakes[0][1], 24, 0, 2.4f}, {"Datmir Tal", RM.lakes[1][0], RM.lakes[1][1], 20, 0, 2.1f}};
+  else
   {   // the outer lakes sit out in the new country, a set distance past the old valley's edge
     const float LA[3] = {3.01f, -1.30f, 2.21f};
     for (int i = 0; i < 3; i++) { P2 g = outerPoint(LA[i], 125); lakeDefs[CORE_LAKES + i].x = g[0]; lakeDefs[CORE_LAKES + i].z = g[1]; }
@@ -1168,6 +1568,7 @@ void generate() {
     const PL pl[] = {{"Deodar Vale", 1.58f, 120}, {"Shila Gorge", 1.25f, 250}, {"Pathar Crags", 0.52f, 140}, {"Him Bugyal", -1.12f, 140}, {"Andhera Van", 3.36f, 140}, {"Neel Bugyal", 2.42f, 140}};
     for (auto& p : pl) { P2 g = outerPoint(p.a, p.past); PLACES.push_back({p.n, g[0], g[1]}); }
   }
+  if (RM.ok) PLACES = RM.places;
 
   // spiral ascents: successive turns are ~45 m apart, so ledges never stack into walls
   // Gauri: long traverses across the face with three broad hairpins (no spiral)
@@ -1290,8 +1691,12 @@ void generate() {
         float x = GRID_MIN + ix * GRID_STEP, z = GRID_MIN + iz * GRID_STEP;
         PathHit q = pathQuery(x, z);
         float k = sstep(std::min(q.td, q.rd), 6.0f, 7.0f);  // keep only the walking surface
+        if (RM.ok) k = std::min(k, 1.0f - 0.8f * cliffZone(x, z));   // v1.3.31: the cliff bands keep their walls
+        if (RM.ok) for (const Summit& sm : SUMMITS) { float d = hypot2(x - sm.x, z - sm.z); if (d > 45 && d < 70) k = 0.0f; }   // v1.3.34 and the temple crags theirs
+        if (RM.ok && !STREAMS.empty()) { float shw = 1.5f, sd = streamDist(x, z, nullptr, &shw); k = std::min(k, sstep(sd, shw + 1.0f, shw + 4.0f)); }   // and the streams their beds
         for (const Shrine& sh : SHRINES) k = std::min(k, sstep(hypot2(x - sh.x, z - sh.z), 24.0f, 34.0f));
         k = std::min(k, sstep(nearRoute(x, z), 4.0f, 9.0f));
+        if (std::max(std::fabs(x), std::fabs(z)) > MAP_HALF - 34.0f) k = 0.0f;   // v1.3.39: the edge cliff keeps its steepness
         keep[(size_t)iz * GRID_N + ix] = k;
       }
   });
@@ -1329,6 +1734,7 @@ void generate() {
         PathHit q = pathQuery(x, z);
         float d = std::min(q.td, q.rd);
         float band = sstep(d, 2.6f, 3.4f) * (1 - sstep(d, 5.0f, 9.0f));
+        if (band > 0 && RM.ok && !STREAMS.empty()) { float shw = 1.5f, sd = streamDist(x, z, nullptr, &shw); band *= sstep(sd, shw + 1.0f, shw + 4.0f); }   // v1.3.32: not in a stream bed
         if (band > 0) g_grid[(size_t)iz * GRID_N + ix] += band * (fbm(x * 0.35f, z * 0.35f, 3, 91) * 0.5f + fbm(x * 1.1f, z * 1.1f, 2, 92) * 0.18f);
       }
   });
@@ -1381,6 +1787,56 @@ void generate() {
       g_grid[kv.first] = std::min(g_grid[kv.first], std::max(kv.second[1], floorH));
     }
   }
+  if (std::getenv("HW_STREAMDBG"))
+    for (auto& S : STREAMS) {
+      size_t i = S.pts.size() / 2; float wy = 0, hw = 0;
+      float d = streamDist(S.pts[i][0], S.pts[i][1], &wy, &hw);
+      std::printf("stream mid %.1f %.1f d %.2f wy %.2f (pt %.2f) hw %.2f ground %.2f natural %.2f\n", S.pts[i][0], S.pts[i][1], d, wy, S.wy[i], hw, getTerrainHeight(S.pts[i][0], S.pts[i][1]), naturalHeight(S.pts[i][0], S.pts[i][1])); std::fflush(stdout);
+      { bool first = true; for (size_t k = 0; k < S.pts.size(); k++) if (first && pathMask(S.pts[k][0], S.pts[k][1]) > 0.3f) { first = false; for (size_t m = k > 10 ? k - 10 : 0; m < std::min(S.pts.size(), k + 6); m++) std::printf("   seq %zu %.1f %.1f wy %.2f ground %.2f path %.2f sd %.2f\n", m, S.pts[m][0], S.pts[m][1], S.wy[m], getTerrainHeight(S.pts[m][0], S.pts[m][1]), pathMask(S.pts[m][0], S.pts[m][1]), streamDist(S.pts[m][0], S.pts[m][1])); } }
+      for (size_t k = 0; k < S.pts.size(); k += 3) if (pathMask(S.pts[k][0], S.pts[k][1]) > 0.3f) { std::printf("  road pt %.1f %.1f wy %.2f ground %.2f base %.2f natural %.2f\n", S.pts[k][0], S.pts[k][1], S.wy[k], getTerrainHeight(S.pts[k][0], S.pts[k][1]), baseHeight(S.pts[k][0], S.pts[k][1]), naturalHeight(S.pts[k][0], S.pts[k][1])); }
+      std::fflush(stdout);
+    }
+  if (std::getenv("HW_REACHDBG") && RM.ok) {   // can each temple top be walked to without its trail? (BFS over the grid)
+    const int N = GRID_N;
+    std::vector<uint8_t> seen((size_t)N * N, 0);
+    std::vector<int> q;
+    auto idx = [&](int i, int j) { return j * N + i; };
+    auto wx = [&](int i) { return GRID_MIN + i * GRID_STEP; };
+    int si = (int)((0 - GRID_MIN) / GRID_STEP), sj = si;
+    q.push_back(idx(si, sj)); seen[idx(si, sj)] = 1;
+    const float maxUp = 0.95f * GRID_STEP + 0.4f;   // walk limit plus a hop
+    const float reachEx = (float)std::atof(std::getenv("HW_REACHDBG"));
+    for (size_t h = 0; h < q.size(); h++) {
+      int i = q[h] % N, j = q[h] / N;
+      float y = g_grid[q[h]];
+      for (int dj = -1; dj <= 1; dj++) for (int di = -1; di <= 1; di++) {
+        int a = i + di, b = j + dj;
+        if (a < 0 || b < 0 || a >= N || b >= N || seen[idx(a, b)]) continue;
+        float x = wx(a), z = wx(b);
+        if (std::fabs(x) > 828 || std::fabs(z) > 828) continue;
+        if (nearRoute(x, z) < reachEx) continue;   // the temple trails themselves don't count
+        float dy = g_grid[idx(a, b)] - y;
+        if (dy > maxUp * ((di && dj) ? 1.414f : 1.0f)) continue;
+        seen[idx(a, b)] = 1; q.push_back(idx(a, b));
+      }
+    }
+    for (auto& sm : SUMMITS) {
+      int i = (int)((sm.x - GRID_MIN) / GRID_STEP + 0.5f), j = (int)((sm.z - GRID_MIN) / GRID_STEP + 0.5f);
+      bool hit = false;
+      for (int dj = -3; dj <= 3; dj++) for (int di = -3; di <= 3; di++) hit |= seen[idx(i + di, j + dj)] != 0;
+      std::printf("reach: %s %s without its trail (h %.1f)\n", sm.name.c_str(), hit ? "CAN be reached" : "cannot be reached", sm.h);
+      if (hit) { std::printf("   profile S:"); for (float dd = 40; dd <= 72; dd += 2.5f) std::printf(" %.0f:%.1f", dd, getTerrainHeight(sm.x - 3, sm.z - dd)); std::printf("\n   profile N:"); for (float dd = 40; dd <= 72; dd += 2.5f) std::printf(" %.0f:%.1f", dd, getTerrainHeight(sm.x, sm.z + dd)); std::printf("\n"); }
+      if (hit) { float x = sm.x - 3, z = sm.z - 57.5f; std::printf("   probe d57.5 south: natural %.1f base %.1f grid %.1f ; ROUTES %zu\n", naturalHeight(x, z), baseHeight(x, z), getTerrainHeight(x, z), ROUTES.size()); }
+      int shown = 0;
+      for (int b = 0; b < N && shown < 6; b++) for (int a = 0; a < N && shown < 6; a++) {
+        float x = wx(a), z = wx(b), d = hypot2(x - sm.x, z - sm.z);
+        if (seen[idx(a, b)] && d > 50 && d < 58) { std::printf("   rim cell %.0f %.0f d %.1f y %.1f route %.1f\n", x, z, d, g_grid[idx(a, b)], nearRoute(x, z)); shown++; }
+      }
+    }
+    std::fflush(stdout);
+  }
+  POIS.clear();
+  for (auto& q : RM.pois) POIS.push_back({q.kind, q.name, q.x, q.z, getTerrainHeight(q.x, q.z), std::atan2(-q.x, -q.z) + valueNoise(q.x, q.z, 5) * 0.6f});
   g_colors.assign((size_t)GRID_N * GRID_N, 0);
   if (const char* tp = std::getenv("HW_TT")) {   // test hook: stamp an external heightmap (512x512 float32) into the valley
     std::vector<float> T((size_t)512 * 512);
@@ -1497,6 +1953,7 @@ const Gap* gapAt(float x, float z, float feet) {
 }
 
 Color terrainColor(float x, float z, float h, float normalY) {
+  if (RM.ok) h *= 0.33f;   // v1.3.30: the real ridges are forested to the top (no permanent snow at ~2,700 m)
   static const Color grass = Color::hex("6c9238"), grassLight = Color::hex("95b54c"), grassDark = Color::hex("47702a"), dry = Color::hex("b19a58");
   static const Color dirt = Color::hex("9c7b4f"), dirtDark = Color::hex("735636"), gravel = Color::hex("8e8576"), gravelDark = Color::hex("6d6558");
   static const Color mud = Color::hex("5a4630"), wet = Color::hex("3f3326"), rock = Color::hex("7f7b74"), rockDark = Color::hex("57534d");
@@ -1506,7 +1963,7 @@ Color terrainColor(float x, float z, float h, float normalY) {
   float fine = valueNoise(x * 0.35f, z * 0.35f, 13);
   float r = hypot2(x, z);
   float rv = valleyRadius(x, z);
-  float u = sstep(r - WARP, rv - 14, rv + 95);
+  float u = RM.ok ? 1.0f : sstep(r - WARP, rv - 14, rv + 95);
   Color out = grass;
   out = out.lerp(grassLight, sstep(broad, 0.0f, 0.6f) * 0.7f);
   out = out.lerp(grassDark, sstep(-broad, 0.1f, 0.7f) * 0.7f);
@@ -1585,6 +2042,11 @@ Color terrainColor(float x, float z, float h, float normalY) {
     Color t = dirt.lerp(gravel, 0.45f).lerp(dirtDark, sstep(fine, 0.2f, 0.8f) * 0.4f);
     out = out.lerp(t, tq * 0.9f);
   }
+  if (RM.ok && !STREAMS.empty()) {   // v1.3.31: wet pebbles and dark mud along the side streams
+    float shw = 1.5f, sd = streamDist(x, z, nullptr, &shw);
+    float k = 1 - sstep(sd + fine * 0.8f, shw + 0.3f, shw + 3.2f);
+    if (k > 0) out = out.lerp(pebble.lerp(wet, 0.45f + 0.3f * fine), k * 0.85f);
+  }
   float snowLine = 152 + fbm(x * 0.02f, z * 0.02f, 2, 61) * 18;
   out = out.lerp(snow, sstep(h, snowLine, snowLine + 22) * (0.08f + 0.92f * sstep(normalY, 0.58f, 0.8f)) * (1 - tq * 0.5f));
   if (bw[B_SNOW] > 0) {   // the snowfields keep their snow all year: drifts on the flats, grass and rock showing on bumps and slopes
@@ -1617,31 +2079,148 @@ std::vector<std::vector<Vec3>> fenceLines() {
   return out;
 }
 
+// v1.3.29: the far mountain ring uses a real hydraulically eroded heightmap (TerraKit "Matterhorn Ridge", MIT licence,
+// assets/textures/terrakit_ridge.r16: 1008 x 1008 16-bit, 4 m texels) instead of ridged noise: proper watersheds,
+// gullies and spurs. It is prefiltered to 8 m (the ring mesh samples every ~10 m) and read mirror-repeated in a turned
+// frame, so the 4 km tile wraps the 7 km ring without seams or lining up with the map axes.
+static std::vector<float> g_tk;
+static int g_tkN = 0;
+static bool loadTerraKit() {
+  if (g_tkN) return true;
+  FILE* f = std::fopen(platform::assetPath("textures/terrakit_ridge.r16").c_str(), "rb");
+  if (!f) return false;
+  std::vector<uint16_t> raw((size_t)1008 * 1008);
+  size_t got = std::fread(raw.data(), 2, raw.size(), f);
+  std::fclose(f);
+  if (got != raw.size()) return false;
+  const int N = 504;
+  g_tk.assign((size_t)N * N, 0);
+  for (int j = 0; j < N; j++)
+    for (int i = 0; i < N; i++) {
+      float s = 0;
+      for (int b = 0; b < 2; b++) for (int a = 0; a < 2; a++) s += raw[(size_t)(j * 2 + b) * 1008 + i * 2 + a];
+      g_tk[(size_t)j * N + i] = s / (4 * 65535.0f);
+    }
+  g_tkN = N;
+  return true;
+}
+static float terraKitAt(float x, float z) {
+  const float ca = std::cos(0.37f), sa = std::sin(0.37f), texel = 8.0f;
+  float u = (x * ca - z * sa) / texel + 131.0f, v = (x * sa + z * ca) / texel + 57.0f;
+  auto mir = [&](float q) { float p = std::fmod(q, 2.0f * (g_tkN - 1)); if (p < 0) p += 2.0f * (g_tkN - 1); return p > g_tkN - 1 ? 2.0f * (g_tkN - 1) - p : p; };
+  u = mir(u); v = mir(v);
+  int i0 = std::min((int)u, g_tkN - 2), j0 = std::min((int)v, g_tkN - 2);
+  float fu = u - i0, fv = v - j0;
+  auto H = [&](int i, int j) { return g_tk[(size_t)j * g_tkN + i]; };
+  return lerpf(lerpf(H(i0, j0), H(i0 + 1, j0), fu), lerpf(H(i0, j0 + 1), H(i0 + 1, j0 + 1), fu), fv);
+}
+
+// v1.3.31 real map: the great range on the horizon. The real peaks out to 30 km (Swargarohini, Bandarpunch and their
+// neighbours, 5,000-6,300 m), squashed less with distance (0.55 near, 0.85 far) so they tower as they do from the
+// valley. Drawn after the sky with depth clamping (it lies past the far plane): rows go outer to inner so nearer ridges
+// paint over farther ones. Where the source tile has no data (south of 31 N) a noise range stands in.
+MeshData buildFarRing() {
+  MeshData d;
+  d.fmt = VFmt::P3C4N4;
+  if (!RM.ok || RM.far.empty()) return d;
+  const int A = 900, Rn = 96;
+  const float r0 = 2330, r1 = 29000;
+  static const Color forest = Color::hex("2f5a24"), rockDark = Color::hex("57534d"), rock = Color::hex("7f7b74"), snow = Color::hex("eef3f7");
+  std::vector<Vec3> pos((size_t)(A + 1) * (Rn + 1));
+  std::vector<uint32_t> col(pos.size());
+  for (int j = 0; j <= Rn; j++) {
+    float t = (float)j / Rn, rr = r0 + (r1 - r0) * std::pow(t, 1.7f);
+    float vs = lerpf(RM.vs, 0.85f, sstep(rr, 4000.0f, 16000.0f));
+    for (int i = 0; i <= A; i++) {
+      float a = (float)i / A * TAU, x = std::cos(a) * rr, z = std::sin(a) * rr;
+      bool ok;
+      float e = farRaw(x, z, ok);
+      if (!ok) e = 3000.0f + ridged(x * 0.00025f + 3, z * 0.00025f - 1, 5, 77) * 2300.0f;   // stand-in range
+      float y = (e - RM.ref) * vs;
+      if (t > 0.94f) y *= 1 - (t - 0.94f) / 0.06f * 0.5f;
+      size_t k = (size_t)j * (A + 1) + i;
+      pos[k] = {x, y, z};
+      bool o2; float ex = farRaw(x + 150, z, o2), ez = farRaw(x, z + 150, o2);
+      float sl = ok && o2 ? hypot2(ex - e, ez - e) / 150.0f : 0.5f;
+      float sn = sstep(e, 4250.0f + valueNoise(x * 0.001f, z * 0.001f, 23) * 450.0f, 4750.0f) * (1 - 0.8f * sstep(sl, 0.7f, 1.3f));   // snow on the high tops, dark rock on the steep faces
+      Color c = forest.lerp(rockDark, sstep(e, 3300, 3700)).lerp(rock, sstep(e, 3700, 4300) * 0.6f).lerp(snow, sn);
+      col[k] = c.packSrgb();
+    }
+  }
+  std::vector<Vec3> nrm(pos.size(), Vec3(0, 0, 0));
+  for (int j = Rn - 1; j >= 0; j--)   // outer rows first: painter's order for the depth-clamped pass
+    for (int i = 0; i < A; i++) {
+      uint32_t a = j * (A + 1) + i, b = a + 1, c = a + A + 1, e2 = c + 1;
+      uint32_t tri[6] = {a, b, c, b, e2, c};
+      for (int q = 0; q < 6; q += 3) {
+        Vec3 n = (pos[tri[q + 1]] - pos[tri[q]]).cross(pos[tri[q + 2]] - pos[tri[q]]);
+        for (int w = 0; w < 3; w++) nrm[tri[q + w]] += n;
+        d.idx.push_back(tri[q]); d.idx.push_back(tri[q + 1]); d.idx.push_back(tri[q + 2]);
+      }
+    }
+  d.verts.resize(pos.size() * sizeof(VtxP3C4N4));
+  VtxP3C4N4* v = (VtxP3C4N4*)d.verts.data();
+  for (size_t k = 0; k < pos.size(); k++) {
+    Vec3 n = nrm[k].normalized();
+    if (n.y < 0) n = -n;
+    v[k].p[0] = pos[k].x; v[k].p[1] = pos[k].y; v[k].p[2] = pos[k].z;
+    v[k].c = col[k];
+    v[k].n[0] = (int8_t)std::lround(n.x * 127); v[k].n[1] = (int8_t)std::lround(n.y * 127); v[k].n[2] = (int8_t)std::lround(n.z * 127); v[k].n[3] = 0;
+    d.bmin = Vec3(std::min(d.bmin.x, pos[k].x), std::min(d.bmin.y, pos[k].y), std::min(d.bmin.z, pos[k].z));
+    d.bmax = Vec3(std::max(d.bmax.x, pos[k].x), std::max(d.bmax.y, pos[k].y), std::max(d.bmax.z, pos[k].z));
+  }
+  d.vertexCount = (int)pos.size();
+  return d;
+}
+
 MeshData buildBackdrop() {
   const int A = 960, Rn = 128;   // v1.1.1: finer far mountains (was 720 x 96): the silhouettes stop reading as facets
-  const float r0 = MAP_HALF - 2, r1 = 3600;
+  const float r0 = MAP_HALF - 2, r1 = RM.ok ? 2450.0f : 3600.0f;   // real map: the far ring (buildFarRing) carries on past the camera's far plane
   static const Color forest = Color::hex("2f5a24"), rockDark = Color::hex("57534d"), rock = Color::hex("7f7b74"), rockWarm = Color::hex("8c7c6a"), snow = Color::hex("eef3f7");
   MeshData d;
   d.fmt = VFmt::P3C4N4;
   std::vector<Vec3> pos((size_t)(A + 1) * (Rn + 1));
   std::vector<uint32_t> col(pos.size());
+  const bool tk = loadTerraKit() && !std::getenv("HW_NOTERRAKIT");   // v1.3.29: asset not shipped (the noise range read better at backdrop resolution): noise path
   for (int j = 0; j <= Rn; j++) {
     float t = (float)j / Rn;
     float rr = r0 + (r1 - r0) * std::pow(t, 1.5f);
     for (int i = 0; i <= A; i++) {
       float a = (float)i / A * TAU;
       float x = std::cos(a) * rr, z = std::sin(a) * rr;
-      float ridge = ridged(x * 0.0026f + 5, z * 0.0026f - 3, 6, 71);
-      float crag = ridged(x * 0.011f - 2, z * 0.011f + 7, 4, 13);
+      float ridge, y, gul = 1.0f;
       float env = std::sin(std::min(1.0f, t * 1.25f) * PI);
-      float y = 140 + env * (80 + std::pow(ridge, 1.7f) * 420 + crag * 55 * sstep(ridge, 0.25f, 0.7f)) + (1 - t) * 70;
-      // erosion: gullies running down the faces (radial stripes in polar space) and a little scree at their feet
-      float gul = ridged(a * 26.0f + valueNoise(x * 0.004f, z * 0.004f, 5) * 3.0f, rr * 0.0035f, 3, 211);
-      float steepish = sstep(ridge, 0.2f, 0.65f) * env;
-      y -= (1.0f - gul) * 34.0f * steepish * sstep(y, 160, 260);
-      if (t > 0.92f) y *= 1 - (t - 0.92f) / 0.08f * 0.6f;
+      ridge = ridged(x * 0.0026f + 5, z * 0.0026f - 3, 6, 71);
+      float crag = ridged(x * 0.011f - 2, z * 0.011f + 7, 4, 13);
+      if (tk) {   // v1.3.29: the noise range keeps the jagged skyline; the eroded TerraKit relief is laid over it
+        float hm = clampf((terraKitAt(x, z) - 0.12f) * 1.35f, 0, 1);
+        ridge = clampf(ridge * 0.7f + hm * 0.45f, 0, 1);
+        y = 140 + env * (80 + std::pow(ridge, 1.6f) * 450 + crag * 40 * sstep(ridge, 0.25f, 0.7f)) + (1 - t) * 70;
+      } else {
+        y = 140 + env * (80 + std::pow(ridge, 1.7f) * 420 + crag * 55 * sstep(ridge, 0.25f, 0.7f)) + (1 - t) * 70;
+        // erosion: gullies running down the faces (radial stripes in polar space) and a little scree at their feet
+        gul = ridged(a * 26.0f + valueNoise(x * 0.004f, z * 0.004f, 5) * 3.0f, rr * 0.0035f, 3, 211);
+        float steepish = sstep(ridge, 0.2f, 0.65f) * env;
+        y -= (1.0f - gul) * 34.0f * steepish * sstep(y, 160, 260);
+      }
+      float realE = 0;
+      if (RM.ok) {   // v1.3.30: the real mountains round the Supin valley, squashed like the map near it and less so far out
+        realE = demRaw(x, z);
+        float vs = RM.vs;   // v1.3.31: same squash as the map (0.55)
+        float rs = hypot2(demRaw(x + 30, z) - demRaw(x - 30, z), demRaw(x, z + 30) - demRaw(x, z - 30)) / 60.0f;   // real slope (rise/run)
+        // the 20 m DEM is smooth at this size: rock ribs and gullies on the steep high faces
+        float rib = ridged(x * 0.006f + 2, z * 0.006f - 7, 3, 213);
+        y = (realE - RM.ref) * vs + (crag * 14.0f + rib * 40.0f) * sstep(realE, 2800, 3600) * sstep(rs, 0.35f, 0.85f);
+        ridge = sstep(realE, 2900.0f, 4100.0f);
+        gul = 1.0f - 0.6f * sstep(rs, 0.7f, 1.2f) * sstep(rib, 0.4f, 0.8f);   // steep ribs shed their snow
+        crag = rs;
+      }
+      if (t > 0.92f && !RM.ok) y *= 1 - (t - 0.92f) / 0.08f * 0.6f;   // (real map: the far ring carries on, no fall-off rim)
       float edge = getTerrainHeight(std::cos(a) * r0, std::sin(a) * r0) - 0.6f;
       y = lerpf(edge, std::max(y, edge), sstep(t, 0, 0.1f));
+      // v1.3.31: the ring starts at a circle, the ground grid is a square: in the square's corners keep the ring under
+      // the ground (on the real map it stood over the corner cliffs as a green roof)
+      if (RM.ok && std::fabs(x) < -GRID_MIN - 2 && std::fabs(z) < -GRID_MIN - 2) y = std::min(y, getTerrainHeight(x, z) - 2.5f);
       size_t k = (size_t)j * (A + 1) + i;
       pos[k] = {x, y, z};
       float sn = sstep(y, 250 + ridge * 50, 340) * (0.55f + 0.45f * sstep(ridge, 0.2f, 0.6f));
@@ -1649,7 +2228,9 @@ MeshData buildBackdrop() {
       float band = 0.5f + 0.5f * std::sin(y * 0.11f + valueNoise(x * 0.006f, z * 0.006f, 17) * 4.0f);
       Color rk = rock.lerp(rockDark, sstep(band, 0.65f, 0.9f) * 0.55f).lerp(rockWarm, sstep(band, 0.0f, 0.2f) * 0.35f);
       sn *= 0.75f + 0.25f * gul;  // snow lingers in the gullies, thinner on the ribs between
-      Color c = forest.lerp(rockDark, sstep(y, 100, 150)).lerp(rk, sstep(y, 140, 200) * 0.7f).lerp(rockWarm, sstep(ridge, 0.3f, 0.7f) * 0.3f).lerp(snow, sn);
+      if (RM.ok) sn = sstep(realE, 4050.0f + valueNoise(x * 0.004f, z * 0.004f, 19) * 350.0f, 4450.0f) * (1 - 0.75f * sstep(crag, 0.8f, 1.4f)) * gul;   // real snowline ~3,800 m; cliffs stay dark
+      Color c = RM.ok ? forest.lerp(rockDark, sstep(realE, 3150, 3450)).lerp(rk, sstep(realE, 3350, 3700) * 0.7f).lerp(snow, sn)
+                      : forest.lerp(rockDark, sstep(y, 100, 150)).lerp(rk, sstep(y, 140, 200) * 0.7f).lerp(rockWarm, sstep(ridge, 0.3f, 0.7f) * 0.3f).lerp(snow, sn);
       col[k] = c.packSrgb();
     }
   }

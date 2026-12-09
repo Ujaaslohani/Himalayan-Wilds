@@ -248,6 +248,9 @@ vec3 lambert(vec3 albedo, vec3 n, float shadow){
   // v1.1.2: only in the forest (u_forestIn), and never more than the sky fill: out in the open g_envVis is not
   // set up for every shader (people, props), so this lit villagers bright orange
   irr += u_sunCol.rgb * vec3(0.55, 0.64, 0.33) * 0.06 * u_forestIn * clamp(1.0 - g_envVis, 0.0, 1.0) * smoothstep(0.0, 0.3, u_sunDir.y) * (0.65 - 0.35 * n.y);
+  // v1.3.34 open-ground bounce: sunlit earth throws a faint warm fill up onto downward / sideways faces (eaves,
+  // jaw lines, animal bellies, rock overhangs), so shade outdoors is not flat sky-blue. Off in the forest (above).
+  irr += u_sunCol.rgb * vec3(0.52, 0.46, 0.36) * 0.05 * (1.0 - u_forestIn) * smoothstep(0.05, 0.4, u_sunDir.y) * clamp(0.5 - 0.5 * n.y, 0.0, 1.0);
   irr += g_fireLight;
   irr += g_lanternC * (0.3 + 0.7 * max(dot(n, g_lanternL), 0.0));
 #if !defined(CAPTURE)
@@ -356,7 +359,10 @@ vec3 lampHaze(vec3 wp){
     float lh = dm.b * 1000.0 - 100.0;
     acc += dm.g * dm.g * (1.0 - smoothstep(1.5, 4.5, abs(q.y - lh - 1.6)));   // the air around the lamp, not under the ground
   }
-  return vec3(1.0, 0.58, 0.26) * acc * (L / 6.0) * 0.016 * night * (1.0 + 1.3 * u_rain);
+  // v1.3.28: saturating and much weaker (v1.3.27 added it linearly: in a village of 40 lit houses the haze summed up
+  // to a white-orange wall). Now a single lamp gives a faint halo and a whole lit street tops out at a soft glow
+  float amt = acc * (L / 6.0);
+  return vec3(1.0, 0.58, 0.26) * (1.0 - exp(-amt * 0.03)) * 0.09 * night * (1.0 + 0.5 * u_rain);
 }
 vec3 fogTint(vec3 wp){
   // aerial perspective: haze brightens and warms toward the sun
@@ -417,6 +423,8 @@ float fogGround(vec3 wp, float depth){
 }
 uniform sampler2DShadow u_shadowMap;
 uniform sampler2DShadow u_shadowPrev;
+uniform sampler2D u_shadowRaw;   // v1.3.29: the current shadow map as plain depths (PCSS blocker search)
+bool g_shRaw = true;             // the tap reads the current map (the raw view matches it)
 float shadowTapK(sampler2DShadow m, mat4 M, vec3 wp, vec3 n, float dc, bool leaf){
   vec4 sp = M * vec4(wp + n * 0.06, 1.0);
   vec3 c = sp.xyz * 0.5 + 0.5;
@@ -439,8 +447,17 @@ float shadowTapK(sampler2DShadow m, mat4 M, vec3 wp, vec3 n, float dc, bool leaf
   } else {
     const vec2 D[8] = vec2[8](vec2(-0.94, -0.34), vec2(0.94, 0.34), vec2(-0.34, 0.94), vec2(0.34, -0.94),
                               vec2(-0.6, 0.55), vec2(0.6, -0.55), vec2(0.15, 0.25), vec2(-0.2, -0.15));
+    // v1.3.29: PCSS (contact-hardening soft shadows): look for the casters above this point; the further they are
+    // (a canopy 10 m up vs a fence post at its foot), the wider the filter. Shadows stay sharp where an object meets
+    // the ground and soften with distance from it. Only the current map has a raw view; the cross-fade one stays plain.
+    float pen = 1.6;
+    if (g_shRaw) {
+      float bs = 0.0, bn = 0.0;
+      for (int i = 0; i < 6; i++) { float d = textureLod(u_shadowRaw, c.xy + D[i] * t * 5.0, 0.0).r; if (d < z) { bs += d; bn += 1.0; } }
+      if (bn > 0.0) pen = clamp((z - bs / bn) * 420.0, 1.0, 6.0) * 1.6;
+    }
     s = 0.0;
-    for (int i = 0; i < 8; i++) s += texture(m, vec3(c.xy + D[i] * t * 1.6, z));
+    for (int i = 0; i < 8; i++) s += texture(m, vec3(c.xy + D[i] * t * pen, z));
     s *= 0.125;
   }
   vec2 e = abs(c.xy - 0.5) * 2.0;
@@ -452,7 +469,7 @@ float shadowMapK(vec3 wp, vec3 n, bool leaf){
   float dc = distance(wp, u_camPos);
   float s = shadowTapK(u_shadowMap, u_shadowMat, wp, n, dc, leaf);
   // crossfade from the previous shadow map so shadows glide as the sun moves instead of stepping
-  if (u_shadowMix.x < 0.999 && dc < 40.0) s = mix(shadowTapK(u_shadowPrev, u_shadowMatPrev, wp, n, dc, leaf), s, u_shadowMix.x);  // far away the step is invisible: skip the second map
+  if (u_shadowMix.x < 0.999 && dc < 40.0) { g_shRaw = false; s = mix(shadowTapK(u_shadowPrev, u_shadowMatPrev, wp, n, dc, leaf), s, u_shadowMix.x); g_shRaw = true; }  // far away the step is invisible: skip the second map
   return mix(1.0, s, u_shadowOn);
 }
 float shadowAtK(vec3 wp, vec3 n, bool leaf){ return envLight(wp) * shadowMapK(wp, n, leaf); }
@@ -515,6 +532,30 @@ out float v_thru;
 out vec3 v_vc, v_vp;  // clip x,y,w now and last frame (un-jittered)
 #endif
 #ifdef WIND
+// v1.3.29: tree wind in three layers, after Unity's Book of the Dead foliage wind:
+//  1 trunk: the whole tree bends downwind with height squared (in windAt), and the crown now also drops a little as it
+//    bends (trunkDrop) so the trunk keeps its length instead of shearing sideways;
+//  2 branches: everything away from the trunk axis bobs and swings on its own phase (one phase per branch, from the
+//    direction and height it grows at), more the further out along the branch; bark and leaves share this exactly, so
+//    leaves stay on their twigs;
+//  3 leaves: the existing per-card flutter on top.
+vec3 treeBranchWind(vec3 p, vec3 wd, float gust, float T_, vec2 seed){
+  float r = length(p.xz);
+  float out_ = smoothstep(0.4, 3.5, r);
+  if (out_ < 0.001) return p;
+  // v1.3.34: the phase must vary smoothly with position. It was hashed per (angle, height) block, so two vertices of one
+  // branch on either side of a block edge moved apart and the branch tore into floating black sticks
+  float ph = p.x * 0.9 + p.z * 0.7 + p.y * 0.45 + seed.x * 0.37;
+  float a = out_ * min(r, 5.0) * 0.022 * (0.35 + gust);
+  float bob = sin(T_ * 1.9 + ph) + 0.4 * sin(T_ * 3.7 + ph * 1.7);
+  p.y += bob * a;                                                                  // branch tip bobs up and down
+  p += wd * (sin(T_ * 1.3 + ph * 0.7) * 0.6 + 0.4) * a * 0.8;                      // and swings with the wind
+  return p;
+}
+float trunkDrop(float h, float gust, float sw, float lean){
+  float d = (0.2 + sw) * 1.1 * gust * h * h + lean * 1.4 * h * h;                 // sideways bend at this height (model units)
+  return d * d / max(h * 12.0 * 2.0, 1.0);                                         // circle-arc drop: crown sinks as the trunk bends
+}
 // wind sway of one vertex at wind-clock T (run twice for motion vectors: now and last frame)
 vec3 windAt(vec3 p, mat4 M, float T_){
   vec3 sO = M[3].xyz;
@@ -538,7 +579,7 @@ vec3 windAt(vec3 p, mat4 M, float T_){
 #elif defined(K_FLOWER)
   { float h = clamp(p.y, 0.0, 1.5); p += sWd * ((0.2 + sSw) * 0.3 * sGust * h * h) + vec3(sin(T_ * 2.3 + sWo.x * 2.0), 0.0, cos(T_ * 2.0 + sWo.y * 2.0)) * 0.025 * sGust * h; }
 #elif defined(K_BARK)
-  { float h = max(p.y, 0.0) / 12.0; p += sWd * ((0.2 + sSw) * 1.1 * sGust * h * h + stLean * 1.4 * h * h); }
+  { float h = max(p.y, 0.0) / 12.0; p = treeBranchWind(p, sWd, sGust, T_, sWo); p += sWd * ((0.2 + sSw) * 1.1 * sGust * h * h + stLean * 1.4 * h * h); p.y -= trunkDrop(h, sGust, sSw, stLean); }
 #elif defined(K_LEAF)
   { float h = max(p.y, 0.0) / 12.0;
 #ifdef VF_GLB
@@ -546,8 +587,10 @@ vec3 windAt(vec3 p, mat4 M, float T_){
     { float tip = clamp(1.0 - a_uv.y, 0.0, 1.0); float ph = T_ * 4.2 + dot(a_pos, vec3(1.6, 1.2, 1.4)) + sWo.x;
       p += vec3(sin(ph), 0.6 * sin(ph * 1.3 + 1.1), cos(ph * 0.9 + 0.7)) * 0.05 * (0.35 + sGust) * tip * tip; }
 #endif
+    p = treeBranchWind(p, sWd, sGust, T_, sWo);
     p += sWd * ((0.2 + sSw) * 1.1 * sGust * h * h + stLean * 1.4 * h * h)
-      + vec3(sin(T_ * 2.9 + a_pos.x * 0.9 + sWo.x), sin(T_ * 3.4 + a_pos.y * 1.2) * 0.5, cos(T_ * 2.6 + a_pos.z * 1.0 + sWo.y)) * 0.06 * sGust * clamp(h * 1.5, 0.3, 1.5); }
+      + vec3(sin(T_ * 2.9 + a_pos.x * 0.9 + sWo.x), sin(T_ * 3.4 + a_pos.y * 1.2) * 0.5, cos(T_ * 2.6 + a_pos.z * 1.0 + sWo.y)) * 0.06 * sGust * clamp(h * 1.5, 0.3, 1.5);
+    p.y -= trunkDrop(h, sGust, sSw, stLean); }
 #elif defined(K_PINE)
   { float h = max(p.y, 0.0) / 12.0; p += sWd * ((0.2 + sSw) * 0.9 * sGust * h * h + stLean * 1.4 * h * h)
       + vec3(sin(T_ * 2.5 + a_pos.y * 1.0 + sWo.x), 0.0, cos(T_ * 2.2 + a_pos.y * 0.9 + sWo.y)) * 0.04 * sGust * clamp(h * 1.5, 0.0, 1.2); }
@@ -1148,7 +1191,7 @@ void main(){
       lit += u_sunCol.rgb * sp * (0.07 + 0.22 * u_wet) * sh * nearK * smoothstep(0.0, 0.15, u_sunDir.y);
       // v1.1.10: dew: in the first hours after sunrise, tiny drops on the leaves glitter in the low sun
       float dew = smoothstep(0.15, 0.55, u_sunDir.x) * (1.0 - smoothstep(0.25, 0.55, u_sunDir.y)) * (1.0 - u_snow) * (1.0 - u_rain) * (1.0 - smoothstep(6.0, 14.0, v_depth));
-      if (dew > 0.01) {
+      if (false && dew > 0.01) {   // v1.3.32: dew glints removed (asked)
         float h = fract(sin(dot(floor(v_wpos * 38.0), vec3(12.99, 78.23, 37.71))) * 43758.5);
         float g = step(0.992, h) * pow(max(dot(reflect(-u_sunDir.xyz, n), Vw), 0.0), 4.0);
         lit += vec3(1.0, 0.98, 0.92) * u_sunCol.rgb * g * dew * 2.5 * sh;

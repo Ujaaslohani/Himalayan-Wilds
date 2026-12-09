@@ -296,6 +296,7 @@ const char* LIFE_VS = R"(
 uniform sampler2D u_height;
 uniform vec4 u_grid;
 uniform vec4 u_life;   // x fireflies, y butterflies, z pollen
+uniform sampler2D u_waterLv;   // v1.3.35: water surface map (unit 21): r = surface height, g = lake/river mask
 out vec4 v_c;
 out float v_kind;
 out float v_flap;
@@ -314,12 +315,16 @@ void main(){
   vec2 rel = mod(base - u_camPos.xz + box * 0.5, box) - box * 0.5;
   vec2 w = u_camPos.xz + rel;
   float gy = hAt(w);
+  // v1.3.35: over a river or lake the bed is far below the surface: fly above the water, and butterflies keep to land
+  vec2 wv = textureLod(u_waterLv, (w + 852.5) * (1.0 / 1705.0), 0.0).rg;
+  float wet = (wv.g > 0.3 && wv.r > gy + 0.03) ? 1.0 : 0.0;
+  gy = max(gy, wv.r * wet);
   float hgt = kind == 0.0 ? 0.4 + sd.z * 2.2 + sin(t * 0.9 + f) * 0.3 : kind == 1.0 ? 0.5 + sd.z * 1.4 + abs(sin(t * 2.2 + f)) * 0.35 : 0.6 + sd.z * 3.0 + sin(t * 0.3 + f) * 0.5;
   vec3 wp = vec3(w.x, gy + hgt, w.y);
   vec4 vp = u_view * vec4(wp, 1.0);
   gl_Position = u_proj * vp;
   float amt = kind == 0.0 ? u_life.x : kind == 1.0 ? u_life.y : u_life.z;
-  float on = step(sd.z * 0.999, amt) * (1.0 - smoothstep(box * 0.35, box * 0.5, length(rel)));
+  float on = step(sd.z * 0.999, amt) * (1.0 - smoothstep(box * 0.35, box * 0.5, length(rel))) * (kind == 1.0 ? 1.0 - wet : 1.0);
   float blink = kind == 0.0 ? smoothstep(0.55, 1.0, sin(t * (1.3 + sd.x) + f * 3.1)) : 1.0;
   vec3 col = kind == 0.0 ? vec3(0.75, 1.0, 0.35) : kind == 1.0 ? mix(vec3(0.95, 0.75, 0.2), mix(vec3(0.9, 0.95, 1.0), vec3(0.65, 0.4, 0.9), step(0.5, sd.y)), step(0.33, sd.x)) : vec3(1.0, 0.96, 0.82);
   v_c = vec4(col, on * blink);
@@ -712,8 +717,19 @@ void update(float dt) {
   // day-length factor: summer sunrise ~4:55 / sunset ~19:05, winter ~6:30 / 17:30
   float tOff = season.index == 1 ? 0.845f : season.index == 3 ? 1.09f : season.index == 0 ? 0.93f : 1.0f;
   sOff = (sOff > 1e8f || std::fabs(tOff - sOff) > 0.05f) ? tOff : sOff + (tOff - sOff) * std::min(1.0f, dt * 0.2f);
-  float hr = E.time;
-  float h = hr >= 0 ? 12.0f + (hr - 12.0f) * sOff : hr;
+  // v1.3.32: long evenings. The afternoon runs slower than the morning, so the sun sets later: spring ~19:45, summer
+  // ~20:30, autumn ~19:00, winter ~18:30 (each 1-1.4 h later than before; sunrise unchanged). The night between sunset
+  // and the next sunrise is spread evenly, so the sun and moon move without a jump at midnight.
+  static float sPm = 1e9f;
+  float tPm = season.index == 1 ? 6.0f / 8.5f : season.index == 3 ? 6.0f / 6.5f : season.index == 0 ? 6.0f / 7.75f : 6.0f / 7.0f;
+  sPm = (sPm > 1e8f || std::fabs(tPm - sPm) > 0.05f) ? tPm : sPm + (tPm - sPm) * std::min(1.0f, dt * 0.2f);
+  float hr = std::fmod(E.time + 48.0f, 24.0f);
+  const float hrRise = 12.0f - 6.0f / sOff, hrSet = 12.0f + 6.0f / sPm, nightLen = 24.0f - hrSet + hrRise;
+  float h;
+  if (hr < hrRise) h = 30.0f - (hrRise - hr) * 12.0f / nightLen;
+  else if (hr <= 12.0f) h = 12.0f + (hr - 12.0f) * sOff;
+  else if (hr <= hrSet) h = 12.0f + (hr - 12.0f) * sPm;
+  else h = 18.0f + (hr - hrSet) * 12.0f / nightLen;
   h = std::fmod(h + 48.0f, 24.0f);
   float ang = ((h - 6) / 24) * TAU;
   float elev = std::sin(ang);

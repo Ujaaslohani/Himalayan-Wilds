@@ -287,6 +287,12 @@ uint32_t rgba(const char* hex, float alpha) {
   return r | (g << 8) | (b << 16) | (a << 24);
 }
 
+// v1.3.34: fade everything drawn since a mark (the minimal HUD fades whole panels in and out)
+size_t vertMark() { return g_verts.size(); }
+void fadeFrom(size_t mark, float a) {
+  if (mark > g_verts.size()) mark = 0;   // a flush happened in between: fade what is left
+  for (size_t i = mark; i < g_verts.size(); i++) g_verts[i].col = withAlpha(g_verts[i].col, a);
+}
 uint32_t withAlpha(uint32_t c, float a) {
   uint32_t al = (uint32_t)std::lround(((c >> 24) & 255) * clampf(a, 0, 1));
   return (c & 0x00ffffffu) | (al << 24);
